@@ -3,6 +3,7 @@ package com.flockyou.adsb.track
 import com.flockyou.adsb.decode.AdsbDecoder
 import com.flockyou.adsb.decode.AdsbMessage
 import com.flockyou.adsb.decode.AltitudeSource
+import com.flockyou.adsb.decode.CprDecoder
 import com.flockyou.adsb.decode.CprFormat
 import com.flockyou.adsb.decode.CprTestEncoder
 import com.flockyou.adsb.decode.GeoPoint
@@ -73,7 +74,11 @@ class AircraftTrackerTest {
 
     @Test
     fun `surface pair needs a reference and then decodes, the next message decodes locally`() {
-        val tracker = AircraftTracker()
+        // Short surface windows, so the message at t0 + 10 s cannot pair globally and can only
+        // be decoded locally against the first fix.
+        val tracker = AircraftTracker(
+            AircraftTracker.Config(surfacePairWindowMs = 5_000, fastSurfacePairWindowMs = 5_000),
+        )
         tracker.update(msg("8C4841753AAB238733C8CD4020B1"), t0)
         tracker.update(msg("8C4841753A8A35323FAEBDAC702D"), t0 + 2_000)
         assertNull("no reference yet", tracker[0x484175]!!.position)
@@ -84,6 +89,22 @@ class AircraftTrackerTest {
         assertTrue(first.onGround)
         assertEquals(52.320607072215964, first.position!!.lat, 1e-9)
         assertEquals(4.734734671456474, first.position!!.lon, 1e-9)
+        assertEquals(1, first.trail.size)
+
+        // The even message again, 7 s after the odd one: too far apart for the 5 s window, so
+        // it is decoded locally against the first fix (7 s old). It must give the even message's
+        // own position, which the global decode of the pair with the even message last gives too
+        // (latitude 52.32304 in the book, about 270 m from the odd message's fix).
+        val even = (msg("8C4841753AAB238733C8CD4020B1") as AdsbMessage.SurfacePosition).cpr
+        val odd = (msg("8C4841753A8A35323FAEBDAC702D") as AdsbMessage.SurfacePosition).cpr
+        val expected = CprDecoder.globalSurface(even, odd, latestIsOdd = false, reference = GeoPoint(51.990, 4.375))!!
+        assertEquals(52.32304, expected.lat, 1e-5)
+        tracker.update(msg("8C4841753AAB238733C8CD4020B1"), t0 + 10_000)
+        val next = tracker[0x484175]!!
+        assertEquals(t0 + 10_000, next.positionAtMs)
+        assertEquals(expected.lat, next.position!!.lat, 1e-9)
+        assertEquals(expected.lon, next.position!!.lon, 1e-9)
+        assertEquals(2, next.trail.size)
     }
 
     @Test

@@ -59,9 +59,10 @@ SampleSource ──► ModeSDemodulator ──► ModeSFrame ──► Crc24 che
                  PPM bit slicing        only for now
                                                     │
                                                     ▼
-                                             AdsbDecoder (DF 17, DF 18 with CF 0)
+                                             AdsbDecoder: DF 17, DF 18 with CF 0;
+                                             DF 4/5/11/20/21 (later)
                                              identification, airborne & surface position
-                                             with altitude, velocity
+                                             with altitude, velocity, squawk (later)
                                                     │
                                                     ▼
                                              AircraftTracker  (per ICAO address, in memory)
