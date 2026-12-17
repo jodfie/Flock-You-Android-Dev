@@ -11,7 +11,10 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.filled.Flight
+import androidx.compose.material.icons.filled.Inventory2
+import androidx.compose.material.icons.filled.Loop
 import androidx.compose.material.icons.filled.LocationOn
 import androidx.compose.material.icons.filled.Map
 import androidx.compose.material.icons.filled.Refresh
@@ -43,7 +46,9 @@ import com.flockyou.ui.components.FlockTopBar
 import com.flockyou.ui.components.KeyValueRow
 import com.flockyou.ui.components.LocalAdvancedMode
 import com.flockyou.ui.components.RawFieldsSection
+import com.flockyou.detection.config.DetectionConstants.AdsbAircraft
 import com.flockyou.ui.components.SettingsGroup
+import com.flockyou.ui.components.SettingsNavRow
 import com.flockyou.ui.components.SliderRow
 import com.flockyou.ui.components.StatusChip
 import com.flockyou.ui.components.SwitchRow
@@ -64,11 +69,22 @@ import com.flockyou.ui.theme.FlockYouTheme
  * (the caller registers the route, the hub decides on the row).
  */
 @Composable
-fun AdsbSettingsScreen(onNavigateBack: () -> Unit, viewModel: AdsbViewModel = hiltViewModel()) {
+fun AdsbSettingsScreen(
+    onNavigateBack: () -> Unit,
+    onOpenAircraftList: () -> Unit = {},
+    onOpenSignaturePacks: () -> Unit = {},
+    viewModel: AdsbViewModel = hiltViewModel(),
+) {
     val ui by viewModel.ui.collectAsStateWithLifecycle()
     AdsbSettingsContent(
         ui = ui,
         onNavigateBack = onNavigateBack,
+        onOpenAircraftList = onOpenAircraftList,
+        onOpenSignaturePacks = onOpenSignaturePacks,
+        onWatchListAlertsChange = viewModel::setWatchListAlerts,
+        onOrbitAlertsChange = viewModel::setOrbitAlerts,
+        onOrbitDistanceChange = viewModel::setOrbitDistanceKm,
+        onOrbitLapsChange = viewModel::setOrbitMinLaps,
         onEnabledChange = viewModel::setEnabled,
         onGainChange = viewModel::setGainStep,
         onShowOnMapChange = viewModel::setShowOnMap,
@@ -91,6 +107,12 @@ internal fun AdsbSettingsContent(
     onRetry: () -> Unit,
     /** Opens the Android USB permission dialog; only ever from this button, never at composition. */
     onAllowUsb: () -> Unit = {},
+    onOpenAircraftList: () -> Unit = {},
+    onOpenSignaturePacks: () -> Unit = {},
+    onWatchListAlertsChange: (Boolean) -> Unit = {},
+    onOrbitAlertsChange: (Boolean) -> Unit = {},
+    onOrbitDistanceChange: (Int) -> Unit = {},
+    onOrbitLapsChange: (Int) -> Unit = {},
 ) {
     val settings = ui.settings
     val spacing = FlockTheme.spacing
@@ -131,6 +153,30 @@ internal fun AdsbSettingsContent(
                         )
                     }
                 }
+            }
+            item(key = "aircraft_list", contentType = "group") {
+                SettingsGroup(title = "Aircraft") {
+                    SettingsNavRow(
+                        title = "Aircraft heard",
+                        subtitle = when {
+                            !ui.on -> "The list of aircraft the receiver hears"
+                            ui.flaggedCount > 0 -> "${AdsbText.count(ui.shown.size, "aircraft")}, ${ui.flaggedCount} flagged"
+                            else -> AdsbText.count(ui.shown.size, "aircraft")
+                        },
+                        icon = Icons.AutoMirrored.Filled.List,
+                        onClick = onOpenAircraftList
+                    )
+                }
+            }
+            item(key = "alerts", contentType = "group") {
+                AdsbAlertsGroup(
+                    ui = ui,
+                    onOpenSignaturePacks = onOpenSignaturePacks,
+                    onWatchListAlertsChange = onWatchListAlertsChange,
+                    onOrbitAlertsChange = onOrbitAlertsChange,
+                    onOrbitDistanceChange = onOrbitDistanceChange,
+                    onOrbitLapsChange = onOrbitLapsChange,
+                )
             }
             item(key = "map", contentType = "group") {
                 SettingsGroup(title = "Map") {
@@ -197,6 +243,79 @@ internal fun AdsbSettingsContent(
                     RawFieldsSection(fields = raw)
                 }
             }
+        }
+    }
+}
+
+/**
+ * Alerts: which aircraft become detections (the RF pattern toggles AIRCRAFT_WATCHLIST /
+ * AIRCRAFT_ORBIT, also on Protection > RF) and the orbit thresholds. Detections and their
+ * notifications follow the notification settings, discreet alerts and the app lock like
+ * every other detection.
+ */
+@Composable
+internal fun AdsbAlertsGroup(
+    ui: AdsbUi,
+    onOpenSignaturePacks: () -> Unit,
+    onWatchListAlertsChange: (Boolean) -> Unit,
+    onOrbitAlertsChange: (Boolean) -> Unit,
+    onOrbitDistanceChange: (Int) -> Unit,
+    onOrbitLapsChange: (Int) -> Unit,
+) {
+    val settings = ui.settings
+    val alerts = ui.alerts
+    val spacing = FlockTheme.spacing
+    SettingsGroup(title = "Alerts") {
+        SwitchRow(
+            title = "Aircraft on a watch list",
+            subtitle = when (alerts.watchListEntries) {
+                0 -> "No watch list imported. Import one as a signature pack with aircraft addresses."
+                else -> "${AdsbText.count(alerts.watchListEntries, "aircraft")} in your active watch lists"
+            },
+            icon = Icons.Default.Flight,
+            checked = alerts.watchList,
+            onCheckedChange = onWatchListAlertsChange
+        )
+        SettingsNavRow(
+            title = "Watch lists",
+            subtitle = "Signature packs: import, check and switch lists. Nothing is downloaded.",
+            icon = Icons.Default.Inventory2,
+            onClick = onOpenSignaturePacks
+        )
+        SwitchRow(
+            title = "Aircraft circling near you",
+            subtitle = "Flags an aircraft that flies full circles around a place near you, judged on its own broadcast " +
+                "positions and your location. Survey, training, news and medical flights circle too, so this alone is a " +
+                "medium-level finding.",
+            icon = Icons.Default.Loop,
+            checked = alerts.orbit,
+            onCheckedChange = onOrbitAlertsChange
+        )
+        SliderRow(
+            title = "Orbit centre within",
+            subtitle = "How close to you the centre of the circles must be.",
+            value = settings.orbitDistanceKm,
+            onValueChangeFinished = onOrbitDistanceChange,
+            valueRange = AdsbAircraft.ORBIT_MIN_DISTANCE_KM..AdsbAircraft.ORBIT_MAX_DISTANCE_KM,
+            steps = AdsbAircraft.ORBIT_MAX_DISTANCE_KM - AdsbAircraft.ORBIT_MIN_DISTANCE_KM - 1,
+            enabled = alerts.orbit,
+            valueLabel = { if (it == AdsbAircraft.ORBIT_DEFAULT_DISTANCE_KM) "$it km (default)" else "$it km" }
+        )
+        SliderRow(
+            title = "Laps before an alert",
+            subtitle = "One full lap is the most sensitive. More laps mean fewer alerts from aircraft just turning nearby.",
+            value = settings.orbitMinLaps,
+            onValueChangeFinished = onOrbitLapsChange,
+            valueRange = 1..AdsbAircraft.ORBIT_MAX_LAPS,
+            steps = AdsbAircraft.ORBIT_MAX_LAPS - 2,
+            enabled = alerts.orbit,
+            valueLabel = { if (it == AdsbAircraft.ORBIT_DEFAULT_LAPS) "$it (default)" else "$it" }
+        )
+        Column(modifier = Modifier.padding(horizontal = spacing.lg, vertical = spacing.sm)) {
+            AdsbNote(
+                "Flagged aircraft are saved as detections and alert like any other: your notification settings, " +
+                    "discreet alerts and app lock apply. ADS-B is not authenticated, so treat a finding as an indication."
+            )
         }
     }
 }

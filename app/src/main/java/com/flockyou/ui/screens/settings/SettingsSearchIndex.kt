@@ -148,6 +148,10 @@ fun buildSettingsSearchEntries(
             Route.ProtectionSensor(ProtectionSensors.WIFI),
             "monitor mode", "raw frames", "frame capture", "deauth", "pcap", "packet capture")
     }
+    e("aircraft_alerts", "Aircraft alerts (watch list, circling near you)", G_DEVICES + SEP + "Aircraft receiver",
+        Route.AdsbReceiver,
+        "aircraft", "watch list", "watchlist", "orbit", "circling", "surveillance aircraft", "helicopter",
+        "ads-b", "adsb", "icao")
     // Raw-frame Wi-Fi patterns: the toggles are listed in every build (disabled when no capture
     // source is compiled in), so their entries are not gated on a feature flag.
     e("wifi_channel_reservation_flood", "Long channel reservations (RTS/CTS flood)",

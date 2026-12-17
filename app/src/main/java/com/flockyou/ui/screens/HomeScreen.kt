@@ -29,6 +29,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.flockyou.R
 import com.flockyou.config.OemFeatureFlags
@@ -70,6 +71,9 @@ fun HomeScreen(
     modifier: Modifier = Modifier
 ) {
     val state by viewModel.homeState.collectAsStateWithLifecycle()
+    // Aircraft row of "More": only when the receiver pages exist (driver or demo traffic)
+    val adsb: AdsbViewModel = hiltViewModel()
+    val showAircraft by adsb.featureVisible.collectAsStateWithLifecycle()
     val advanced = LocalAdvancedMode.current
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -181,7 +185,7 @@ private fun HomeContent(
         }
 
         item(key = "more", contentType = CONTENT_TYPE_MORE) {
-            HomeMoreGroup(flipperState = state.flipperConnectionState, onNavigate = onNavigate)
+            HomeMoreGroup(flipperState = state.flipperConnectionState, showAircraft = showAircraft, onNavigate = onNavigate)
         }
 
         item(key = "technical", contentType = CONTENT_TYPE_TECHNICAL) {
@@ -197,13 +201,15 @@ private fun HomeContent(
 @Composable
 private fun HomeMoreGroup(
     flipperState: FlipperConnectionState,
+    showAircraft: Boolean,
     onNavigate: (Route) -> Unit
 ) {
     val showFlipper = OemFeatureFlags.FLIPPER_ZERO_ENABLED && Route.Flipper.isEnabled()
     val showBugSweep = Route.BugSweep.isEnabled()
     val showRouteSweep = Route.RouteSweep.isEnabled()
     val showDrones = Route.Drones.isEnabled()
-    if (!showFlipper && !showBugSweep && !showRouteSweep && !showDrones) return
+    val aircraftRow = showAircraft && Route.Aircraft.isEnabled()
+    if (!showFlipper && !showBugSweep && !showRouteSweep && !showDrones && !aircraftRow) return
 
     SettingsGroup(modifier = Modifier.fillMaxWidth(), title = "More") {
         var first = true
@@ -246,6 +252,17 @@ private fun HomeMoreGroup(
                 subtitle = "Drones in the air now and flight replays",
                 icon = Icons.Default.Flight,
                 onClick = { onNavigate(Route.Drones) },
+                showChevron = true
+            )
+            first = false
+        }
+        if (aircraftRow) {
+            if (!first) SettingsDivider()
+            SettingsRow(
+                title = "Aircraft",
+                subtitle = "Aircraft the receiver hears, and any flagged",
+                icon = Icons.Default.Flight,
+                onClick = { onNavigate(Route.Aircraft) },
                 showChevron = true
             )
         }

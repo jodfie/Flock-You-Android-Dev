@@ -155,4 +155,13 @@ class SettingsSearchIndexTest {
         assertTrue(search("raw frame", advanced = false).any { it.id == "wifi_probe_request_match" })
         assertTrue(search("cts", advanced = false).any { it.id == "wifi_channel_reservation_flood" })
     }
+
+    @Test
+    fun `aircraft alerts are found by watch list and orbit words`() {
+        val entry = buildSettingsSearchEntries(torEnabled = false, shannonSwitchVisible = false).single { it.id == "aircraft_alerts" }
+        assertEquals(com.flockyou.ui.navigation.Route.AdsbReceiver, entry.route)
+        listOf("watch list", "circling", "icao").forEach { word ->
+            assertTrue(word, entry.keywords.contains(word))
+        }
+    }
 }

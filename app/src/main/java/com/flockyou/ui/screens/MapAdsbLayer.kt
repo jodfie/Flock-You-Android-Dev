@@ -55,6 +55,11 @@ import com.flockyou.adsb.source.AdsbSources
 import com.flockyou.config.OemFeatureFlags
 import com.flockyou.data.AdsbSettings
 import com.flockyou.data.AdsbSettingsRepository
+import com.flockyou.data.DetectionSettingsRepository
+import com.flockyou.data.RfPattern
+import com.flockyou.data.sigpack.PackEntryType
+import com.flockyou.data.sigpack.SignaturePackRepository
+import com.flockyou.data.sigpack.SignaturePackState
 import com.flockyou.detection.remoteid.GroundPosition
 import com.flockyou.service.ScanningServiceConnection
 import com.flockyou.ui.components.AdsbLiveMapLayer
@@ -71,6 +76,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import org.osmdroid.util.GeoPoint
@@ -106,6 +112,25 @@ internal fun adsbHubSummary(settings: AdsbSettings, live: AdsbLiveSnapshot): Str
     else -> live.summary()
 }
 
+/**
+ * The aircraft alert switches (RfPattern toggles of the detection settings) and how many
+ * aircraft addresses the active watch lists hold. Pure value.
+ */
+data class AdsbAlerts(
+    val watchList: Boolean = RfPattern.AIRCRAFT_WATCHLIST.defaultEnabled,
+    val orbit: Boolean = RfPattern.AIRCRAFT_ORBIT.defaultEnabled,
+    val watchListEntries: Int = 0,
+) {
+    companion object {
+        fun of(patterns: Set<RfPattern>, packs: SignaturePackState) = AdsbAlerts(
+            watchList = RfPattern.AIRCRAFT_WATCHLIST in patterns,
+            orbit = RfPattern.AIRCRAFT_ORBIT in patterns,
+            watchListEntries = packs.activePacks.flatMap { p -> p.pack.entries.filter { it.type == PackEntryType.ICAO_ADDRESS } }
+                .map { it.pattern }.distinct().size,
+        )
+    }
+}
+
 /** Everything the aircraft screens show, re-derived every second so ages keep counting. */
 data class AdsbUi(
     val settings: AdsbSettings = AdsbSettings(),
@@ -115,7 +140,13 @@ data class AdsbUi(
     val shown: List<LiveAircraft> = emptyList(),
     val user: GroundPosition? = null,
     val nowMs: Long = 0L,
+    val alerts: AdsbAlerts = AdsbAlerts(),
+    /** [shown] split into aircraft that are detections and the rest (built in [of], off the main thread). */
+    val flaggedShown: List<LiveAircraft> = emptyList(),
+    val otherShown: List<LiveAircraft> = emptyList(),
 ) {
+    /** Aircraft shown that are also detections. */
+    val flaggedCount: Int get() = flaggedShown.size
     val featureVisible: Boolean get() = adsbFeatureVisible(settings)
     /** The receiver is switched on (whatever its state). */
     val on: Boolean get() = featureVisible && settings.enabled
@@ -126,7 +157,10 @@ data class AdsbUi(
 
     companion object {
         /** Pure: moves the ages of [snapshot] on to [nowMs] and applies the range limit. */
-        fun of(settings: AdsbSettings, snapshot: AdsbLiveSnapshot, user: GroundPosition?, nowMs: Long): AdsbUi {
+        fun of(
+            settings: AdsbSettings, snapshot: AdsbLiveSnapshot, user: GroundPosition?, nowMs: Long,
+            alerts: AdsbAlerts = AdsbAlerts(),
+        ): AdsbUi {
             val extra = if (snapshot.atWallMs > 0) ((nowMs - snapshot.atWallMs) / 1000).coerceIn(0, 3600) else 0
             val aged = snapshot.aircraft.mapNotNull { a ->
                 val heard = a.heardAgeS + extra
@@ -140,7 +174,8 @@ data class AdsbUi(
             val shown = AdsbLiveList.ordered(
                 AdsbLiveList.withinRange(aged, settings.rangeKm, user?.latitude, user?.longitude)
             )
-            return AdsbUi(settings, current, shown, user, nowMs)
+            val (flagged, others) = shown.partition { it.flag != null }
+            return AdsbUi(settings, current, shown, user, nowMs, alerts, flagged, others)
         }
     }
 }
@@ -149,6 +184,8 @@ data class AdsbUi(
 class AdsbViewModel @Inject constructor(
     serviceConnection: ScanningServiceConnection,
     @ApplicationContext private val appContext: Context,
+    private val detectionSettings: DetectionSettingsRepository,
+    signaturePacks: SignaturePackRepository,
 ) : ViewModel() {
     private val repository = AdsbSettingsRepository(appContext)
 
@@ -167,8 +204,17 @@ class AdsbViewModel @Inject constructor(
         }
     }.distinctUntilChanged().flowOn(Dispatchers.IO)
 
-    val ui: StateFlow<AdsbUi> = combine(repository.settings, serviceConnection.adsbLive, user, tick) { s, live, u, now ->
-        AdsbUi.of(s, live, u, now)
+    /** Whether the aircraft pages exist (see [adsbFeatureVisible]); no ticking, for Home. */
+    val featureVisible: StateFlow<Boolean> = repository.settings.map { adsbFeatureVisible(it) }
+        .distinctUntilChanged()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(2_000), false)
+
+    private val alerts = combine(detectionSettings.settings, signaturePacks.state) { s, packs ->
+        AdsbAlerts.of(s.enabledRfPatterns, packs)
+    }.distinctUntilChanged()
+
+    val ui: StateFlow<AdsbUi> = combine(repository.settings, serviceConnection.adsbLive, user, tick, alerts) { s, live, u, now, a ->
+        AdsbUi.of(s, live, u, now, a)
     }.flowOn(Dispatchers.Default)
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(2_000), AdsbUi())
 
@@ -178,6 +224,15 @@ class AdsbViewModel @Inject constructor(
     fun setRangeLimitEnabled(enabled: Boolean) = edit { setRangeLimitEnabled(enabled) }
     fun setRangeLimitKm(km: Int) = edit { setRangeLimitKm(km) }
     fun setDemoTraffic(demo: Boolean) = edit { setDemoTraffic(demo) }
+    fun setOrbitDistanceKm(km: Int) = edit { setOrbitDistanceKm(km) }
+    fun setOrbitMinLaps(laps: Int) = edit { setOrbitMinLaps(laps) }
+    fun setWatchListAlerts(on: Boolean) {
+        viewModelScope.launch { detectionSettings.toggleRfPattern(RfPattern.AIRCRAFT_WATCHLIST, on) }
+    }
+    fun setOrbitAlerts(on: Boolean) {
+        viewModelScope.launch { detectionSettings.toggleRfPattern(RfPattern.AIRCRAFT_ORBIT, on) }
+    }
+
     /** "Try again" on the status card: the service starts the receiver afresh. */
     fun retry() = edit { requestRestart() }
 
@@ -409,7 +464,7 @@ private fun AdsbKeyEntry(label: String, color: androidx.compose.ui.graphics.Colo
 }
 
 @Composable
-private fun AdsbRow(aircraft: LiveAircraft, selected: Boolean, onClick: () -> Unit) {
+internal fun AdsbRow(aircraft: LiveAircraft, selected: Boolean, onClick: () -> Unit) {
     val muted = MaterialTheme.colorScheme.onSurfaceVariant
     Row(
         modifier = Modifier
@@ -418,7 +473,9 @@ private fun AdsbRow(aircraft: LiveAircraft, selected: Boolean, onClick: () -> Un
             .clickable(role = Role.Button, onClickLabel = "Show this aircraft", onClick = onClick)
             .padding(vertical = FlockTheme.spacing.sm)
             .semantics(mergeDescendants = true) {
-                contentDescription = AdsbText.spoken(aircraft) + ", last heard ${AdsbText.ago(aircraft.heardAgeS)}" +
+                contentDescription = AdsbText.spoken(aircraft) +
+                    (aircraft.flag?.let { ", flagged, ${it.displayName} level" } ?: "") +
+                    ", last heard ${AdsbText.ago(aircraft.heardAgeS)}" +
                     if (selected) ", selected on the map" else ""
             },
         horizontalArrangement = Arrangement.spacedBy(FlockTheme.spacing.md),
@@ -455,6 +512,7 @@ private fun AdsbRow(aircraft: LiveAircraft, selected: Boolean, onClick: () -> Un
                 selected -> Text("Selected on the map", style = MaterialTheme.typography.labelSmall)
             }
         }
+        aircraft.flag?.let { com.flockyou.ui.components.ThreatBadge(threatLevel = it, compact = true) }
         Text(AdsbText.ago(aircraft.heardAgeS), style = FlockTheme.typography.dataSmall, color = muted)
     }
 }

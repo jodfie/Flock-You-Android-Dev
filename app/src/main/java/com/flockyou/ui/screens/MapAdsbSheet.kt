@@ -91,8 +91,14 @@ internal fun aircraftFields(a: LiveAircraft, user: GroundPosition?, nowMs: Long)
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-internal fun AdsbAircraftSheetContent(state: AdsbMapState, icaoHex: String, onDismiss: () -> Unit) {
-    val aircraft = state.ui.snapshot.aircraft.firstOrNull { it.icaoHex == icaoHex }
+internal fun AdsbAircraftSheetContent(state: AdsbMapState, icaoHex: String, onDismiss: () -> Unit) =
+    AdsbAircraftDetail(ui = state.ui, icaoHex = icaoHex, onDismiss = onDismiss)
+
+/** The aircraft sheet body; also used by the Aircraft list screen. */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun AdsbAircraftDetail(ui: AdsbUi, icaoHex: String, onDismiss: () -> Unit) {
+    val aircraft = ui.snapshot.aircraft.firstOrNull { it.icaoHex == icaoHex }
     val spacing = FlockTheme.spacing
     val muted = MaterialTheme.colorScheme.onSurfaceVariant
     Column(
@@ -155,16 +161,26 @@ internal fun AdsbAircraftSheetContent(state: AdsbMapState, icaoHex: String, onDi
                     icon = Icons.Default.History
                 )
             }
-            if (state.ui.snapshot.isDemo) StatusChip("Demo traffic", StatusTone.WARNING)
+            if (ui.snapshot.isDemo) StatusChip("Demo traffic", StatusTone.WARNING)
         }
-        val fields = remember(aircraft, state.ui.user, state.ui.nowMs) {
-            aircraftFields(aircraft, state.ui.user, state.ui.nowMs)
+        aircraft.flag?.let { level ->
+            Row(horizontalArrangement = Arrangement.spacedBy(spacing.sm), verticalAlignment = Alignment.CenterVertically) {
+                com.flockyou.ui.components.ThreatBadge(threatLevel = level, compact = true)
+                Text(
+                    text = "Saved as a detection: on a watch list or circling near you. Open it from Detections.",
+                    style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+        }
+        val fields = remember(aircraft, ui.user, ui.nowMs) {
+            aircraftFields(aircraft, ui.user, ui.nowMs)
         }
         Column { fields.forEach { AircraftFieldRow(it) } }
         if (!aircraft.hasPosition) {
             Text(AdsbText.NO_POSITION_NOTE, style = MaterialTheme.typography.bodySmall, color = muted)
         }
-        if (state.ui.snapshot.isDemo) AdsbNote(AdsbText.DEMO_NOTE, emphasised = true)
+        if (ui.snapshot.isDemo) AdsbNote(AdsbText.DEMO_NOTE, emphasised = true)
         AdsbNote(AdsbText.NOT_AUTHENTICATED)
         if (aircraft.hasPosition) {
             Row(horizontalArrangement = Arrangement.spacedBy(spacing.sm)) {
