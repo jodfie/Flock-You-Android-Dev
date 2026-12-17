@@ -91,13 +91,8 @@ internal fun aircraftFields(a: LiveAircraft, user: GroundPosition?, nowMs: Long)
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-internal fun AdsbAircraftSheetContent(state: AdsbMapState, icaoHex: String, onDismiss: () -> Unit) =
-    AdsbAircraftDetail(ui = state.ui, icaoHex = icaoHex, onDismiss = onDismiss)
-
-/** The aircraft sheet body; also used by the Aircraft list screen. */
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-internal fun AdsbAircraftDetail(ui: AdsbUi, icaoHex: String, onDismiss: () -> Unit) {
+internal fun AdsbAircraftSheetContent(state: AdsbMapState, icaoHex: String, onDismiss: () -> Unit) {
+    val ui = state.ui
     val aircraft = ui.snapshot.aircraft.firstOrNull { it.icaoHex == icaoHex }
     val spacing = FlockTheme.spacing
     val muted = MaterialTheme.colorScheme.onSurfaceVariant

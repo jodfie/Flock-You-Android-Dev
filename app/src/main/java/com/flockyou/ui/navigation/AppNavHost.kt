@@ -491,14 +491,7 @@ private fun AppNavGraph(
         if (OemFeatureFlags.ADSB_ENABLED) composable<Route.AdsbReceiver> {
             com.flockyou.ui.screens.settings.AdsbSettingsScreen(
                 onNavigateBack = { navController.popBackGuarded() },
-                onOpenAircraftList = { navController.navigateSingleTop(Route.Aircraft) },
                 onOpenSignaturePacks = { navController.navigateSingleTop(Route.SignaturePacks) }
-            )
-        }
-        if (OemFeatureFlags.ADSB_ENABLED) composable<Route.Aircraft> {
-            com.flockyou.ui.screens.aircraft.AircraftScreen(
-                onNavigateBack = { navController.popBackGuarded() },
-                onOpenSettings = { navController.navigateSingleTop(Route.AdsbReceiver) }
             )
         }
         composable<Route.AlertCustomization> {

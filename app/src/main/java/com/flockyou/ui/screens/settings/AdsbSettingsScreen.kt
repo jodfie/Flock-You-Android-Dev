@@ -11,7 +11,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.filled.Flight
 import androidx.compose.material.icons.filled.Inventory2
 import androidx.compose.material.icons.filled.Loop
@@ -71,7 +70,6 @@ import com.flockyou.ui.theme.FlockYouTheme
 @Composable
 fun AdsbSettingsScreen(
     onNavigateBack: () -> Unit,
-    onOpenAircraftList: () -> Unit = {},
     onOpenSignaturePacks: () -> Unit = {},
     viewModel: AdsbViewModel = hiltViewModel(),
 ) {
@@ -79,7 +77,6 @@ fun AdsbSettingsScreen(
     AdsbSettingsContent(
         ui = ui,
         onNavigateBack = onNavigateBack,
-        onOpenAircraftList = onOpenAircraftList,
         onOpenSignaturePacks = onOpenSignaturePacks,
         onWatchListAlertsChange = viewModel::setWatchListAlerts,
         onOrbitAlertsChange = viewModel::setOrbitAlerts,
@@ -108,7 +105,6 @@ internal fun AdsbSettingsContent(
     onRetry: () -> Unit,
     /** Opens the Android USB permission dialog; only ever from this button, never at composition. */
     onAllowUsb: () -> Unit = {},
-    onOpenAircraftList: () -> Unit = {},
     onOpenSignaturePacks: () -> Unit = {},
     onWatchListAlertsChange: (Boolean) -> Unit = {},
     onOrbitAlertsChange: (Boolean) -> Unit = {},
@@ -153,20 +149,6 @@ internal fun AdsbSettingsContent(
                             valueLabel = { if (it == AdsbSettings.GAIN_STEPS - 1) "Highest (default)" else "Lower (${it + 1} of ${AdsbSettings.GAIN_STEPS})" }
                         )
                     }
-                }
-            }
-            item(key = "aircraft_list", contentType = "group") {
-                SettingsGroup(title = "Aircraft") {
-                    SettingsNavRow(
-                        title = "Aircraft heard",
-                        subtitle = when {
-                            !ui.on -> "The list of aircraft the receiver hears"
-                            ui.flaggedCount > 0 -> "${AdsbText.count(ui.shown.size, "aircraft")}, ${ui.flaggedCount} flagged"
-                            else -> AdsbText.count(ui.shown.size, "aircraft")
-                        },
-                        icon = Icons.AutoMirrored.Filled.List,
-                        onClick = onOpenAircraftList
-                    )
                 }
             }
             item(key = "alerts", contentType = "group") {

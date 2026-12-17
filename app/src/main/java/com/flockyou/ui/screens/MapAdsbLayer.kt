@@ -76,7 +76,6 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
-import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import org.osmdroid.util.GeoPoint
@@ -141,12 +140,7 @@ data class AdsbUi(
     val user: GroundPosition? = null,
     val nowMs: Long = 0L,
     val alerts: AdsbAlerts = AdsbAlerts(),
-    /** [shown] split into aircraft that are detections and the rest (built in [of], off the main thread). */
-    val flaggedShown: List<LiveAircraft> = emptyList(),
-    val otherShown: List<LiveAircraft> = emptyList(),
 ) {
-    /** Aircraft shown that are also detections. */
-    val flaggedCount: Int get() = flaggedShown.size
     val featureVisible: Boolean get() = adsbFeatureVisible(settings)
     /** The receiver is switched on (whatever its state). */
     val on: Boolean get() = featureVisible && settings.enabled
@@ -174,8 +168,7 @@ data class AdsbUi(
             val shown = AdsbLiveList.ordered(
                 AdsbLiveList.withinRange(aged, settings.rangeKm, user?.latitude, user?.longitude)
             )
-            val (flagged, others) = shown.partition { it.flag != null }
-            return AdsbUi(settings, current, shown, user, nowMs, alerts, flagged, others)
+            return AdsbUi(settings, current, shown, user, nowMs, alerts)
         }
     }
 }
@@ -203,11 +196,6 @@ class AdsbViewModel @Inject constructor(
             delay(ADSB_USER_POSITION_REFRESH_MS)
         }
     }.distinctUntilChanged().flowOn(Dispatchers.IO)
-
-    /** Whether the aircraft pages exist (see [adsbFeatureVisible]); no ticking, for Home. */
-    val featureVisible: StateFlow<Boolean> = repository.settings.map { adsbFeatureVisible(it) }
-        .distinctUntilChanged()
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(2_000), false)
 
     private val alerts = combine(detectionSettings.settings, signaturePacks.state) { s, packs ->
         AdsbAlerts.of(s.enabledRfPatterns, packs)
@@ -472,7 +460,7 @@ private fun AdsbKeyEntry(label: String, color: androidx.compose.ui.graphics.Colo
 }
 
 @Composable
-internal fun AdsbRow(aircraft: LiveAircraft, selected: Boolean, onClick: () -> Unit) {
+private fun AdsbRow(aircraft: LiveAircraft, selected: Boolean, onClick: () -> Unit) {
     val muted = MaterialTheme.colorScheme.onSurfaceVariant
     Row(
         modifier = Modifier

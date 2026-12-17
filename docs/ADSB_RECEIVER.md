@@ -2,7 +2,7 @@
 
 Status (branch `claude/keen-ride-dvsn8i`): phase 1 (decoder core), phase 3 (map layer,
 aircraft sheet, settings page, data path to the UI) and phase 4 (surveillance-aircraft
-detections, watch list, orbit rule, "Aircraft" list screen) are written and unit tested.
+detections, watch list, orbit rule, flags in the phase 3 map sheets) are written and unit tested.
 Phase 2 is written on the Kotlin side (device table, USB discovery and permission, the
 I/Q -> demodulator -> decoder source, receiver states, gain) but the native driver
 (`libflockrtlsdr.so`: librtlsdr + libusb through the NDK) is not built yet, so
@@ -162,7 +162,7 @@ Rules that follow from the existing constraints:
 | 1 (done) | Decoder core: CRC-24, frame parsing, DF17/18 messages, CPR, aircraft tracker, demodulator fed from 8-bit I/Q. JVM unit tests with cited test vectors and synthetic I/Q built from them; a recorded I/Q fixture from a real stick follows with phase 2. Pure Kotlin, no Android types, not wired into the app yet. | No |
 | 2 (Kotlin side done) | `librtlsdr` + libusb from pinned source through the NDK (CI builds it for every flavor, stripped when the flag is off), notices in `NOTICE.md` and `assets/licenses/`, USB permission dialog and attach/detach, `AdsbSubsystem`, settings switch, service status. Device checks (wipe trigger, Device Integrity) before merge. | Yes |
 | 3 (done, on demo traffic) | Live map layer, aircraft sheet, "Aircraft heard" list, settings page, hub row, design tokens; data path `AdsbPipeline` → `ScanningServiceState.adsbLive` → IPC (`MSG_ADSB_DATA`, one bounded snapshot a second) → `AdsbViewModel`. Gated by `OEM_FEATURE_ADSB_ENABLED`. Checked on a Pixel 9 Pro XL with demo traffic (v0.1.21); not against real traffic, which needs phase 2. Trail: one point every 5 s, 30 points sent (two and a half minutes), shortened to 8 before any aircraft is dropped from a crowded snapshot. | Yes, to verify |
-| 4 (done, on demo traffic) | Surveillance aircraft detections, watch-list import (signature packs, `icao_address`), orbit analysis, "Aircraft" list screen (`Route.Aircraft`, flagged aircraft first), badges on the map sheet. JVM tests on synthetic tracks. | Yes, plus real-world tuning |
+| 4 (done, on demo traffic) | Surveillance aircraft detections, watch-list import (signature packs, `icao_address`), orbit analysis; flagged aircraft first with a severity badge in phase 3's "Aircraft heard" sheet and the aircraft sheet; alert switches and thresholds on the receiver settings page. JVM tests on synthetic tracks. | Yes, plus real-world tuning |
 
 ## What is left for phase 2
 
