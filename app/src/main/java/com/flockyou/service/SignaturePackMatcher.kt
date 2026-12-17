@@ -1,5 +1,6 @@
 package com.flockyou.service
 
+import com.flockyou.adsb.detect.AircraftDetectionEngine
 import com.flockyou.data.CustomRule
 import com.flockyou.data.RuleType
 import com.flockyou.data.model.Detection
@@ -19,7 +20,8 @@ import java.util.UUID
  *
  * SSID / BLE name / MAC prefix / service UUID entries are turned into [CustomRule]s and run
  * by the same [CustomRuleMatcher] as the user's own rules (same regex validation, same step
- * budget). Bluetooth company IDs, which custom rules do not have, are matched here.
+ * budget). Bluetooth company IDs, which custom rules do not have, are matched here, and so
+ * are aircraft ICAO addresses (the ADS-B receiver's watch list, [matchIcao]).
  *
  * Verified packs are consulted before unverified ones. An unverified pack's score is capped
  * below CRITICAL ([SignaturePackLimits.MAX_UNVERIFIED_SCORE]). Entries beyond the global
@@ -32,6 +34,7 @@ class SignaturePackMatcher(activePacks: List<Source>) {
 
     private val citations = HashMap<String, String>()
     private val companyRules = LinkedHashMap<Int, CustomRule>()
+    private val icaoEntries = HashMap<String, AircraftDetectionEngine.WatchHit>()
     private val rules: CustomRuleMatcher
 
     /** Entries left out because of the global caps. */
@@ -54,7 +57,15 @@ class SignaturePackMatcher(activePacks: List<Source>) {
                 }
                 val rule = toRule(source, index, entry)
                 citations[rule.id] = cite(source, entry)
-                if (entry.type == PackEntryType.BLE_COMPANY_ID) {
+                if (entry.type == PackEntryType.ICAO_ADDRESS) {
+                    // First pack wins (verified packs come first)
+                    icaoEntries.putIfAbsent(entry.pattern, AircraftDetectionEngine.WatchHit(
+                        name = entry.name,
+                        citation = citations[rule.id] ?: cite(source, entry),
+                        score = rule.threatScore,
+                        deviceType = entry.deviceType,
+                    ))
+                } else if (entry.type == PackEntryType.BLE_COMPANY_ID) {
                     val id = entry.pattern.removePrefix("0x").toIntOrNull(16) ?: return@forEachIndexed
                     companyRules.putIfAbsent(id, rule)
                 } else {
@@ -70,6 +81,13 @@ class SignaturePackMatcher(activePacks: List<Source>) {
     }
 
     val isEmpty: Boolean get() = entryCount == 0
+
+    /** Aircraft watch-list entries active now. */
+    val icaoEntryCount: Int get() = icaoEntries.size
+
+    /** The watch-list entry for an aircraft's ICAO address (six hex digits, any case), or null. */
+    fun matchIcao(icaoHex: String): AircraftDetectionEngine.WatchHit? =
+        if (icaoEntries.isEmpty()) null else icaoEntries[icaoHex.uppercase(java.util.Locale.ROOT)]
 
     fun matchWifi(ssid: String, bssid: String, rssi: Int, latitude: Double?, longitude: Double?): Detection? =
         rules.matchWifi(ssid, bssid, rssi, latitude, longitude)
@@ -111,8 +129,8 @@ class SignaturePackMatcher(activePacks: List<Source>) {
             PackEntryType.BLE_NAME_REGEX -> RuleType.BLE_NAME_REGEX
             PackEntryType.MAC_OUI -> RuleType.MAC_PREFIX
             PackEntryType.BLE_SERVICE_UUID -> RuleType.BLE_SERVICE_UUID
-            // Not evaluated by CustomRuleMatcher; kept in companyRules only
-            PackEntryType.BLE_COMPANY_ID -> RuleType.BLE_SERVICE_UUID
+            // Not evaluated by CustomRuleMatcher; kept in companyRules / icaoEntries only
+            PackEntryType.BLE_COMPANY_ID, PackEntryType.ICAO_ADDRESS -> RuleType.BLE_SERVICE_UUID
         },
         deviceType = entry.deviceType,
         threatScore = SignaturePackPolicy.effectiveScore(entry.threatScore, source.verified),
@@ -126,7 +144,11 @@ class SignaturePackMatcher(activePacks: List<Source>) {
         const val PACK_MARKER = "[SIGNATURE_PACK]"
 
         fun cite(source: Source, entry: PackEntry): String {
-            val what = if (entry.type == PackEntryType.BLE_COMPANY_ID) "company ID ${entry.pattern}" else entry.pattern
+            val what = when (entry.type) {
+                PackEntryType.BLE_COMPANY_ID -> "company ID ${entry.pattern}"
+                PackEntryType.ICAO_ADDRESS -> "ICAO ${entry.pattern}"
+                else -> entry.pattern
+            }
             val status = if (source.verified) "verified" else "unverified"
             return "$PACK_MARKER ${source.pack.name} v${source.pack.version} ($status): ${entry.name}: $what"
         }

@@ -28,6 +28,7 @@ import java.util.Base64
 object SignaturePackCodec {
 
     private val COMPANY_ID_FORMAT = Regex("^(0[xX])?[0-9A-Fa-f]{1,4}$")
+    private val ICAO_FORMAT = Regex("^[0-9A-Fa-f]{6}$")
     /** U+FEFF, which some editors put in front of UTF-8 files. */
     private val BYTE_ORDER_MARK = 0xFEFF.toChar()
     private val HEX_64 = Regex("^[0-9a-fA-F]{64}$")
@@ -192,6 +193,13 @@ object SignaturePackCodec {
         PackEntryType.BLE_COMPANY_ID -> {
             if (!COMPANY_ID_FORMAT.matches(pattern)) fail("pattern rejected: use a 16-bit company ID like 0x004C")
             formatCompanyId(pattern.removePrefix("0x").removePrefix("0X").toInt(16))
+        }
+        PackEntryType.ICAO_ADDRESS -> {
+            if (!ICAO_FORMAT.matches(pattern)) fail("pattern rejected: use a 24-bit ICAO address of six hex digits like A1B2C3")
+            val upper = pattern.uppercase()
+            // All zeros / all ones are not allocated to any aircraft (ICAO Annex 10 Vol III, chapter 9)
+            if (upper == "000000" || upper == "FFFFFF") fail("pattern rejected: $upper is not an aircraft address")
+            upper
         }
     }
 

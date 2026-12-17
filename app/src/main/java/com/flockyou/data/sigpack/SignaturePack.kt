@@ -28,7 +28,9 @@ enum class PackEntryType(val wireName: String, val displayName: String) {
     BLE_NAME_REGEX("ble_name_regex", "BLE name"),
     MAC_OUI("mac_oui", "MAC prefix"),
     BLE_SERVICE_UUID("ble_service_uuid", "BLE service UUID"),
-    BLE_COMPANY_ID("ble_company_id", "BLE company ID");
+    BLE_COMPANY_ID("ble_company_id", "BLE company ID"),
+    /** 24-bit ICAO aircraft address, six hex digits: an aircraft watch list for the ADS-B receiver. */
+    ICAO_ADDRESS("icao_address", "Aircraft ICAO address");
 
     val isRegex: Boolean get() = this == SSID_REGEX || this == BLE_NAME_REGEX
 

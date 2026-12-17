@@ -37,12 +37,13 @@ MAX_FILE_BYTES = 512 * 1024
 MAX_ENTRIES = 500
 MAX_REGEX_ENTRIES = 200
 MAX_PATTERN_LENGTH = 200
-ENTRY_TYPES = {"ssid_regex", "ble_name_regex", "mac_oui", "ble_service_uuid", "ble_company_id"}
+ENTRY_TYPES = {"ssid_regex", "ble_name_regex", "mac_oui", "ble_service_uuid", "ble_company_id", "icao_address"}
 THREAT_LEVELS = {"CRITICAL": (90, 100), "HIGH": (70, 89), "MEDIUM": (50, 69), "LOW": (30, 49), "INFO": (0, 29)}
 PACK_ID = re.compile(r"^[a-z0-9][a-z0-9._-]{2,63}$")
 MAC_PREFIX = re.compile(r"^([0-9A-Fa-f]{2}[:-]){2,5}[0-9A-Fa-f]{2}$")
 UUID = re.compile(r"^([0-9a-fA-F]{4}|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$")
 COMPANY_ID = re.compile(r"^(0[xX])?[0-9A-Fa-f]{1,4}$")
+ICAO = re.compile(r"^[0-9A-Fa-f]{6}$")
 
 
 def die(message):
@@ -124,6 +125,8 @@ def lint(pack):
             die(where + ": use a full UUID or a 4-digit hex short UUID")
         elif kind == "ble_company_id" and not COMPANY_ID.match(pattern):
             die(where + ": use a 16-bit company ID like 0x004C")
+        elif kind == "icao_address" and (not ICAO.match(pattern) or pattern.upper() in ("000000", "FFFFFF")):
+            die(where + ": use a 24-bit ICAO address of six hex digits like A1B2C3")
         if not re.match(r"^[A-Z][A-Z0-9_]*$", need(entry, "deviceType", str, where)):
             die(where + ": deviceType must be a DeviceType enum name, e.g. UNKNOWN_SURVEILLANCE")
         score = entry.get("threatScore")

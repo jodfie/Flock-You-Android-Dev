@@ -86,7 +86,7 @@ A `.sigpack` file is a JSON envelope:
 
 | Field | Required | Rules |
 |-------|----------|-------|
-| `type` | yes | `ssid_regex`, `ble_name_regex`, `mac_oui`, `ble_service_uuid`, `ble_company_id` |
+| `type` | yes | `ssid_regex`, `ble_name_regex`, `mac_oui`, `ble_service_uuid`, `ble_company_id`, `icao_address` |
 | `pattern` | yes | see below |
 | `deviceType` | yes | a `DeviceType` enum name (`data/model/Detection.kt`), e.g. `FLOCK_SAFETY_CAMERA`. A name this app version does not know is mapped to `UNKNOWN_SURVEILLANCE` and reported as a warning at import, so a pack written for a newer app still detects. |
 | `threatScore` | no | integer 0-100 |
@@ -104,6 +104,7 @@ Patterns:
 | `mac_oui` | 3 to 6 hex octets, `AA:BB:CC` | BSSID and BLE address prefix |
 | `ble_service_uuid` | full UUID, or 4 hex digits for a 16-bit UUID | advertised service UUIDs |
 | `ble_company_id` | 16-bit Bluetooth company identifier, 1 to 4 hex digits with an optional `0x`, e.g. `0x1234` (placeholder) | company IDs of the advertisement's manufacturer data |
+| `icao_address` | 24-bit ICAO aircraft address, exactly six hex digits, e.g. `A1B2C3` (placeholder); `000000` and `FFFFFF` are refused | addresses of aircraft heard by the ADS-B receiver (docs/ADSB_RECEIVER.md) |
 
 Regexes go through the same checks as custom rules (`RuleRegexSafety`): must compile, no
 backreferences, no repeated group that contains a repeat or `|` (catastrophic backtracking),
@@ -127,6 +128,14 @@ Detections cite their origin in `matchedPatterns`:
 `[SIGNATURE_PACK] <pack name> v<version> (verified|unverified): <entry name>: <pattern>`.
 Company-ID matches are recorded with the detection method "Manufacturer OUI" (there is no
 dedicated method); the citation names the company ID.
+
+`icao_address` entries are an aircraft watch list. They never match a WiFi or Bluetooth scan
+result; the ADS-B receiver looks each aircraft it hears up by address
+(`SignaturePackMatcher.matchIcao`) and raises an "Aircraft Watch List" detection with the
+entry's score (unverified packs capped as above), cited as `... : <entry name>: ICAO <address>`.
+Use `deviceType` `SURVEILLANCE_AIRCRAFT`. Take addresses from a published registry and cite it
+in `sourceUrl`; the app never looks an address up online. ADS-B is not authenticated, so a
+match says an aircraft broadcast that address, not that it is that aircraft.
 
 ## Building and signing a pack
 

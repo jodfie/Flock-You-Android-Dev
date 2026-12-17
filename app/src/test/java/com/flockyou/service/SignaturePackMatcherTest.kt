@@ -143,4 +143,39 @@ class SignaturePackMatcherTest {
         assertNull(m.matchWifi("unit1", "aa:bb:cc:dd:ee:ff", -50, null, null))
         assertNull(m.matchBle("aa:bb:cc:dd:ee:ff", "tag-0000", -50, emptyList(), listOf(0xFFF0), null, null))
     }
+
+    @Test
+    fun `icao address entries form the aircraft watch list`() {
+        val list = pack("org.test.air", "Air", listOf(
+            """{"type":"icao_address","pattern":"a1b2c3","name":"Test aircraft","deviceType":"SURVEILLANCE_AIRCRAFT","threatLevel":"HIGH"}""",
+            """{"type":"icao_address","pattern":"00FF10","name":"Other","deviceType":"SURVEILLANCE_AIRCRAFT"}"""
+        ).joinToString(","))
+        val m = matcher(true, list)
+        assertEquals(2, m.icaoEntryCount)
+        val hit = m.matchIcao("A1B2C3")
+        assertNotNull(hit)
+        assertEquals("Test aircraft", hit!!.name)
+        assertEquals(80, hit.score)
+        assertEquals(DeviceType.SURVEILLANCE_AIRCRAFT, hit.deviceType)
+        assertTrue(hit.citation, hit.citation.contains("Air v7 (verified): Test aircraft: ICAO A1B2C3"))
+        assertEquals(SignaturePackLimits.DEFAULT_THREAT_SCORE, m.matchIcao("00ff10")!!.score)
+        assertNull(m.matchIcao("ABCDEF"))
+        // ICAO entries never match scan results
+        assertNull(m.matchWifi("A1B2C3", "aa:bb:cc:dd:ee:ff", -50, null, null))
+        assertNull(m.matchBle("aa:bb:cc:dd:ee:ff", "A1B2C3", -50, emptyList(), emptyList(), null, null))
+        // Unverified: capped like every other entry
+        val cappedScore = matcher(false, pack("org.test.air2", "Air2",
+            """{"type":"icao_address","pattern":"A1B2C3","name":"X","deviceType":"SURVEILLANCE_AIRCRAFT","threatScore":99}""")
+        ).matchIcao("A1B2C3")!!.score
+        assertTrue(cappedScore <= SignaturePackLimits.MAX_UNVERIFIED_SCORE)
+    }
+
+    @Test
+    fun `malformed icao addresses are refused`() {
+        listOf("A1B2C", "A1B2C3D", "G1B2C3", "000000", "ffffff").forEach { bad ->
+            val json = """{"id":"org.test.bad","name":"Bad","version":1,"author":"T","created":"2026-12-10","entries":[""" +
+                """{"type":"icao_address","pattern":"$bad","deviceType":"SURVEILLANCE_AIRCRAFT"}]}"""
+            assertTrue(bad, SignaturePackCodec.parse(json.toByteArray(), 1) is PackParseResult.Error)
+        }
+    }
 }
