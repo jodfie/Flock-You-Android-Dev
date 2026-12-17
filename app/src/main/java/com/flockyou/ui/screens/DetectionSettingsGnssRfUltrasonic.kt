@@ -192,6 +192,11 @@ private val RF_GROUPS = patternGroups(
         RfPattern.SUBGHZ_FOLLOWING,
         RfPattern.TPMS_FOLLOWING,
         RfPattern.HIDDEN_TRANSMITTER
+    ),
+    // Settings > Devices and AI > Aircraft receiver has the orbit distance and laps
+    "Aircraft receiver (ADS-B, RTL-SDR stick)" to listOf(
+        RfPattern.AIRCRAFT_WATCHLIST,
+        RfPattern.AIRCRAFT_ORBIT
     )
 )
 

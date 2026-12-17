@@ -671,4 +671,76 @@ object DetectionConstants {
         // in DetectionSettings. This object is reserved for future satellite-specific
         // constants.
     }
+
+    /**
+     * Surveillance-aircraft rules of the ADS-B receiver (docs/ADSB_RECEIVER.md, phase 4;
+     * adsb/detect/). An orbit alone is a weak indicator: survey, training, news and medical
+     * flights circle too, and so do aircraft in a holding pattern. It is therefore MEDIUM on its
+     * own and only a watch-list match next to it raises the level.
+     */
+    object AdsbAircraft {
+        // --- Track kept for the orbit analysis (memory only) ---
+
+        /** Minimum spacing of the positions kept per aircraft. Aircraft send two positions a second. */
+        const val ORBIT_SAMPLE_INTERVAL_MS = 5_000L
+
+        /**
+         * Longest stretch of track looked at. A light aircraft at 90 kt in a standard-rate
+         * turn takes two minutes a lap, a wide orbit at 120 kt about five; 20 minutes holds
+         * the two laps a cautious setting asks for at the slow end.
+         */
+        const val ORBIT_WINDOW_MS = 20 * 60_000L
+
+        /** Positions kept per aircraft: the window at the sample spacing, plus slack. */
+        const val ORBIT_MAX_SAMPLES = 260
+
+        /** Aircraft whose track is kept at once; least recently updated dropped first. */
+        const val ORBIT_MAX_AIRCRAFT = 400
+
+        /** No position for this long breaks the turn count: the aircraft was not followed in between. */
+        const val ORBIT_MAX_GAP_MS = 60_000L
+
+        /** Shorter moves are not a direction: a hovering helicopter's jitter must not add up to turns. */
+        const val ORBIT_MIN_SEGMENT_M = 40.0
+
+        /** A larger change of course between two segments is not a turn that can be followed. */
+        const val ORBIT_MAX_COURSE_STEP_DEG = 120.0
+
+        /** Orbits tighter than this are not what a manned aircraft flies (and cannot be told from jitter). */
+        const val ORBIT_MIN_RADIUS_M = 150.0
+
+        /** Wider circles are routing, not watching one place. */
+        const val ORBIT_MAX_RADIUS_M = 5_000.0
+
+        /**
+         * Orbits flown above this are left out: watching a place from the air is done low,
+         * while airliners hold at higher levels. An unknown altitude is not left out.
+         */
+        const val ORBIT_MAX_ALTITUDE_FT = 12_000
+
+        /** Default and range of "orbit centre within" (setting, km from the phone). */
+        const val ORBIT_DEFAULT_DISTANCE_KM = 3
+        const val ORBIT_MIN_DISTANCE_KM = 1
+        const val ORBIT_MAX_DISTANCE_KM = 10
+
+        /** Default and range of the laps an orbit needs (setting). One lap is the most sensitive. */
+        const val ORBIT_DEFAULT_LAPS = 1
+        const val ORBIT_MAX_LAPS = 3
+
+        /** A position older than this is not added to the track (the tracker keeps the last one for longer). */
+        const val POSITION_FRESH_MS = 10_000L
+
+        // --- Scores (levels via ThreatScoring.scoreToSeverity) ---
+
+        /** Orbit alone: MEDIUM. */
+        const val SCORE_ORBIT = 60
+
+        /** Orbit and watch-list match together: at least HIGH. */
+        const val SCORE_ORBIT_AND_WATCHED = 80
+
+        // --- Pacing ---
+
+        /** A flagged aircraft is handed to the pipeline again at most this often (refreshes last seen). */
+        const val REFRESH_INTERVAL_MS = 60_000L
+    }
 }

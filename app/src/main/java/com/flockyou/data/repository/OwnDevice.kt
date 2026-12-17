@@ -127,7 +127,9 @@ object OwnDeviceMatcher {
         // What a Remote ID drone is doing relative to the user (DroneFlightPatternAnalyzer)
         DetectionMethod.DRONE_INTERCEPT,
         DetectionMethod.DRONE_CIRCLING,
-        DetectionMethod.DRONE_FOLLOWING
+        DetectionMethod.DRONE_FOLLOWING,
+        // What an aircraft heard by the ADS-B receiver did around the user (AircraftOrbitAnalyzer)
+        DetectionMethod.AIRCRAFT_ORBIT
     )
 
     /** Consumer tracker types: marking one never uses its name, only its exact address. */

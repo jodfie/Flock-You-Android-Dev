@@ -14,7 +14,9 @@ package com.flockyou.data.model
  *    fingerprint of a coded signal, a carrier's frequency bucket, or the jammer finding;
  *  - satellite findings (detection/handler/SatelliteDetectionHandler.kt): [SATELLITE_ROW_PREFIX] +
  *    anomaly type + connection episode;
- *  - WiFi Aware Remote ID: a per-session peer token.
+ *  - WiFi Aware Remote ID: a per-session peer token;
+ *  - aircraft from the ADS-B receiver (adsb/detect/AircraftDetectionFactory.kt):
+ *    [ADSB_ROW_PREFIX] + the six-digit ICAO address.
  *
  * Anything that presents the column as an address (an export column, the automation
  * broadcast, an OUI lookup, own-device matching, a "MAC address" label or copy action) asks
@@ -37,6 +39,9 @@ object DetectionAddress {
     /** Satellite findings: one row per anomaly type per satellite connection, no device address. */
     const val SATELLITE_ROW_PREFIX = "satellite:"
 
+    /** Aircraft heard by the ADS-B receiver: the row key is the aircraft's 24-bit ICAO address, not a MAC. */
+    const val ADSB_ROW_PREFIX = "adsb:"
+
     private val MAC_SHAPE = Regex("^[0-9A-Fa-f]{2}([:-][0-9A-Fa-f]{2}){5}$")
 
     /** True when [value] has the form of a hardware address (six octets, ":" or "-" separated). */
@@ -51,5 +56,6 @@ object DetectionAddress {
             value.startsWith(PROBE_ROW_PREFIX, ignoreCase = true) ||
             value.startsWith(BOARD_RF_ROW_PREFIX, ignoreCase = true) ||
             value.startsWith(ULTRASONIC_ROW_PREFIX, ignoreCase = true) ||
-            value.startsWith(SATELLITE_ROW_PREFIX, ignoreCase = true))
+            value.startsWith(SATELLITE_ROW_PREFIX, ignoreCase = true) ||
+            value.startsWith(ADSB_ROW_PREFIX, ignoreCase = true))
 }

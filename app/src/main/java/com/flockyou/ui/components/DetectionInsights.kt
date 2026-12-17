@@ -165,6 +165,7 @@ private fun getHighThreatSummary(detection: Detection): String {
         DeviceType.CCTV_CAMERA, DeviceType.PTZ_CAMERA -> "Surveillance camera with ${if ((detection.measuredDbm() ?: -100) > -60) "clear view of you" else "coverage of this area"}."
         DeviceType.WIFI_PINEAPPLE -> "Network attack device - do not connect to unknown WiFi here."
         DeviceType.DRONE -> "Drone with camera detected ${detection.signalStrength.description.lowercase()}."
+        DeviceType.SURVEILLANCE_AIRCRAFT -> "Aircraft on a watch list or circling near you. ADS-B is not authenticated: treat it as an indication."
         else -> "${detection.deviceType.displayName} confirmed. Recording or monitoring likely active."
     }
 }

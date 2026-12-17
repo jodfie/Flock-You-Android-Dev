@@ -63,6 +63,10 @@ object ImpactFactors {
         DeviceType.VEHICLE_TPMS to 1.5,
         DeviceType.DRONE to 1.4,
 
+        // Aircraft from the ADS-B receiver (watch list / orbit): records from above, like a
+        // drone or hidden camera; nothing in ADS-B shows interception, so not 2.0
+        DeviceType.SURVEILLANCE_AIRCRAFT to 1.3,
+
         // Moderate impact - privacy violations
         DeviceType.HIDDEN_CAMERA to 1.3,
         // Wearable camera that can record bystanders without their knowledge

@@ -569,6 +569,7 @@ class FalsePositiveAnalyzer @Inject constructor(
         DeviceType.PACKET_SNIFFER,
         DeviceType.MAN_IN_MIDDLE,
         DeviceType.DRONE,
+        DeviceType.SURVEILLANCE_AIRCRAFT,
         DeviceType.SURVEILLANCE_INFRASTRUCTURE,
         DeviceType.FACIAL_RECOGNITION,
         DeviceType.CROWD_ANALYTICS,

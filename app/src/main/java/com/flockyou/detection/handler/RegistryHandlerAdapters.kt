@@ -379,6 +379,7 @@ class RfRegistryHandler @Inject constructor(
     override val supportedDeviceTypes: Set<DeviceType> = setOf(
         DeviceType.RF_JAMMER,
         DeviceType.DRONE,
+        DeviceType.SURVEILLANCE_AIRCRAFT,
         DeviceType.SURVEILLANCE_INFRASTRUCTURE,
         DeviceType.RF_INTERFERENCE,
         DeviceType.RF_ANOMALY,
@@ -396,7 +397,9 @@ class RfRegistryHandler @Inject constructor(
         DetectionMethod.RF_SUBGHZ_FOLLOWING,
         DetectionMethod.IR_SIGNAL,
         DetectionMethod.RF_TPMS_FOLLOWING,
-        DetectionMethod.RF_TPMS_SIGHTING
+        DetectionMethod.RF_TPMS_SIGHTING,
+        DetectionMethod.AIRCRAFT_WATCHLIST,
+        DetectionMethod.AIRCRAFT_ORBIT
     )
 
     override val displayName: String = "RF Detection Handler"

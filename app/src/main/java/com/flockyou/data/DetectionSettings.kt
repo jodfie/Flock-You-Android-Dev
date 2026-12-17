@@ -180,7 +180,10 @@ enum class RfPattern(val displayName: String, val description: String, val defau
     SUBGHZ_FOLLOWING("Sub-GHz Transmitter Following (Flipper)", "Flags a decoded remote or sensor that a Flipper Zero received at three or more of your places. A transmitter you carry yourself gives the same pattern", true),
     // Its own switch, so turning off routine decoded-signal storage (SUBGHZ_SIGNAL, which the
     // Essential preset leaves out) does not also drop replay-attack evidence
-    SUBGHZ_REPLAY("Repeated Sub-GHz Codes (Flipper)", "Flags the same decoded remote code received in three or more separate transmissions within a minute. For a rolling-code remote this is not normal use (a captured code being replayed); for a fixed-code remote it is only noted", true)
+    SUBGHZ_REPLAY("Repeated Sub-GHz Codes (Flipper)", "Flags the same decoded remote code received in three or more separate transmissions within a minute. For a rolling-code remote this is not normal use (a captured code being replayed); for a fixed-code remote it is only noted", true),
+    // ADS-B receiver (docs/ADSB_RECEIVER.md): only while the aircraft receiver is switched on
+    AIRCRAFT_WATCHLIST("Aircraft on a Watch List (ADS-B)", "Flags an aircraft whose ICAO address is in a watch list you imported as a signature pack. Needs the aircraft receiver (RTL-SDR stick)", true),
+    AIRCRAFT_ORBIT("Aircraft Circling Near You (ADS-B)", "Flags an aircraft that flies full circles around a place near you, from its own broadcast positions. Survey, training, news and medical flights and holding patterns circle too. Needs the aircraft receiver (RTL-SDR stick)", true)
 }
 
 /**

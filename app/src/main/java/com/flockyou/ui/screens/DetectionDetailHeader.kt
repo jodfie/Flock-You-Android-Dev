@@ -114,7 +114,7 @@ private val TRACKER_TYPES = setOf(
 private val HACKING_TOOL_TYPES = setOf(
     DeviceType.FLIPPER_ZERO, DeviceType.FLIPPER_ZERO_SPAM, DeviceType.WIFI_PINEAPPLE, DeviceType.HACKRF_SDR
 )
-private val COVERT_TYPES = setOf(DeviceType.DRONE, DeviceType.HIDDEN_CAMERA, DeviceType.HIDDEN_TRANSMITTER)
+private val COVERT_TYPES = setOf(DeviceType.DRONE, DeviceType.SURVEILLANCE_AIRCRAFT, DeviceType.HIDDEN_CAMERA, DeviceType.HIDDEN_TRANSMITTER)
 private val SIGNAL_MANIPULATION_TYPES = setOf(DeviceType.GNSS_SPOOFER, DeviceType.GNSS_JAMMER, DeviceType.RF_JAMMER)
 private val SMART_HOME_CAMERA_TYPES = setOf(
     DeviceType.RING_DOORBELL, DeviceType.NEST_CAMERA, DeviceType.WYZE_CAMERA, DeviceType.ARLO_CAMERA

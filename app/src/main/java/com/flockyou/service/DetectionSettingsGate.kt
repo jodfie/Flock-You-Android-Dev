@@ -170,6 +170,8 @@ object DetectionSettingsGate {
         DetectionMethod.IR_SIGNAL, DetectionMethod.RF_HIDDEN_TRANSMITTER -> RfPattern.HIDDEN_TRANSMITTER
         DetectionMethod.RF_TPMS_FOLLOWING, DetectionMethod.RF_TPMS_SIGHTING -> RfPattern.TPMS_FOLLOWING
         DetectionMethod.RF_SUBGHZ_FOLLOWING -> RfPattern.SUBGHZ_FOLLOWING
+        DetectionMethod.AIRCRAFT_WATCHLIST -> RfPattern.AIRCRAFT_WATCHLIST
+        DetectionMethod.AIRCRAFT_ORBIT -> RfPattern.AIRCRAFT_ORBIT
         else -> null
     }
 

@@ -82,6 +82,7 @@ internal object ThreatAdvice {
         DeviceType.SMART_GLASSES,
         DeviceType.HIDDEN_TRANSMITTER,
         DeviceType.DRONE,
+        DeviceType.SURVEILLANCE_AIRCRAFT,
         DeviceType.RING_DOORBELL,
         DeviceType.NEST_CAMERA,
         DeviceType.WYZE_CAMERA,

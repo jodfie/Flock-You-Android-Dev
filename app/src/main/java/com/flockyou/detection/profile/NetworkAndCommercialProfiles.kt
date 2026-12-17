@@ -155,6 +155,36 @@ internal fun networkAndCommercialProfiles(): Map<DeviceType, DeviceTypeProfile> 
             simplePrivacyImpact = "You may be photographed or recorded from above"
         ),
 
+        DeviceType.SURVEILLANCE_AIRCRAFT to DeviceTypeProfile(
+            deviceType = DeviceType.SURVEILLANCE_AIRCRAFT,
+            description = "Aircraft heard on 1090 MHz (ADS-B) that is on an imported watch list or flew circles around a place near you. Its position is what it broadcasts about itself; ADS-B is not authenticated.",
+            category = "Aerial Surveillance",
+            surveillanceType = "Aerial Monitoring",
+            typicalOperator = "Law enforcement and government aviation units, contractors; also survey, training, news and medical flights",
+            legalFramework = "Aerial observation from public airspace; sensor use varies by jurisdiction",
+            dataCollected = listOf(
+                "Aerial video and photography",
+                "Thermal/infrared imagery (equipped)",
+                "Wide-area persistent imagery (equipped)",
+                "Cell-site simulator data (equipped; not visible in ADS-B)"
+            ),
+            privacyImpact = PrivacyImpact.MEDIUM,
+            recommendations = listOf(
+                Recommendation(1, "Note the time, callsign and ICAO address", RecommendationUrgency.MEDIUM),
+                Recommendation(2, "Look the address up in a public aircraft registry later, offline or on another device", RecommendationUrgency.LOW),
+                Recommendation(3, "An orbit alone is common: weigh it with other findings", RecommendationUrgency.LOW)
+            ),
+            aiPromptTemplate = null,
+            threatScoreBase = 60,
+            threatModifiers = listOf(
+                ThreatModifier("On a watch list", 20, "Known surveillance aircraft"),
+                ThreatModifier("Orbiting near you", 10, "Possible targeted observation"),
+                ThreatModifier("Near an airport", -15, "Holding and training patterns circle too")
+            ),
+            simpleDescription = "An aircraft on a watch list or circling near you",
+            simplePrivacyImpact = "You or your area may be observed from the air"
+        ),
+
         // ==================== Commercial Surveillance ====================
         DeviceType.CCTV_CAMERA to DeviceTypeProfile(
             deviceType = DeviceType.CCTV_CAMERA,
