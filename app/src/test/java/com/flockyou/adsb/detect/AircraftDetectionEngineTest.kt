@@ -141,4 +141,17 @@ class AircraftDetectionEngineTest {
         assertFalse(private.rawData!!.contains("Orbit centre to you"))
         assertFalse(private.matchedPatterns!!.contains(" from you"))
     }
+
+    @Test
+    fun `flagged aircraft are listed first, most serious first`() {
+        val list = com.flockyou.adsb.live.AdsbLiveList.ordered(listOf(
+            com.flockyou.adsb.live.LiveAircraft("000001", callsign = "AAA", latitude = 1.0, longitude = 1.0),
+            com.flockyou.adsb.live.LiveAircraft("000002", callsign = "BBB", flagLevel = "MEDIUM"),
+            com.flockyou.adsb.live.LiveAircraft("000003", callsign = "CCC", latitude = 1.0, longitude = 1.0, flagLevel = "HIGH"),
+            com.flockyou.adsb.live.LiveAircraft("000004", callsign = "DDD", flagLevel = "NOT_A_LEVEL"),
+        ))
+        assertEquals(listOf("000003", "000002", "000001", "000004"), list.map { it.icaoHex })
+        assertEquals(ThreatLevel.HIGH, list.first().flag)
+        assertEquals(null, list.last().flag)
+    }
 }

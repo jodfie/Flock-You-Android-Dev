@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
+import com.flockyou.detection.config.DetectionConstants.AdsbAircraft
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
@@ -25,6 +26,14 @@ data class AdsbSettings(
     val demoTraffic: Boolean = false,
     /** Counts "Try again" taps; a change makes the service start the receiver afresh. */
     val restartRequest: Int = 0,
+    /**
+     * Alert threshold: an orbit counts when its centre is within this many km of the phone
+     * (adsb/detect/AircraftOrbitAnalyzer). The pattern switches themselves are the RF pattern
+     * toggles AIRCRAFT_ORBIT / AIRCRAFT_WATCHLIST of the detection settings.
+     */
+    val orbitDistanceKm: Int = AdsbAircraft.ORBIT_DEFAULT_DISTANCE_KM,
+    /** Alert threshold: full laps an orbit needs (1 is the most sensitive). */
+    val orbitMinLaps: Int = AdsbAircraft.ORBIT_DEFAULT_LAPS,
 ) {
     /** Range limit in force, or null. */
     val rangeKm: Int? get() = rangeLimitKm.takeIf { rangeLimitEnabled }
@@ -51,6 +60,8 @@ class AdsbSettingsRepository(context: Context) {
         val RANGE_LIMIT_KM = intPreferencesKey("adsb_range_limit_km")
         val DEMO_TRAFFIC = booleanPreferencesKey("adsb_demo_traffic")
         val RESTART_REQUEST = intPreferencesKey("adsb_restart_request")
+        val ORBIT_DISTANCE_KM = intPreferencesKey("adsb_orbit_distance_km")
+        val ORBIT_MIN_LAPS = intPreferencesKey("adsb_orbit_min_laps")
     }
 
     val settings: Flow<AdsbSettings> = store.data.map { prefs ->
@@ -63,6 +74,10 @@ class AdsbSettingsRepository(context: Context) {
                 .coerceIn(AdsbSettings.MIN_RANGE_KM, AdsbSettings.MAX_RANGE_KM),
             demoTraffic = prefs[Keys.DEMO_TRAFFIC] ?: false,
             restartRequest = prefs[Keys.RESTART_REQUEST] ?: 0,
+            orbitDistanceKm = (prefs[Keys.ORBIT_DISTANCE_KM] ?: AdsbAircraft.ORBIT_DEFAULT_DISTANCE_KM)
+                .coerceIn(AdsbAircraft.ORBIT_MIN_DISTANCE_KM, AdsbAircraft.ORBIT_MAX_DISTANCE_KM),
+            orbitMinLaps = (prefs[Keys.ORBIT_MIN_LAPS] ?: AdsbAircraft.ORBIT_DEFAULT_LAPS)
+                .coerceIn(1, AdsbAircraft.ORBIT_MAX_LAPS),
         )
     }
 
@@ -74,5 +89,11 @@ class AdsbSettingsRepository(context: Context) {
         store.edit { it[Keys.RANGE_LIMIT_KM] = km.coerceIn(AdsbSettings.MIN_RANGE_KM, AdsbSettings.MAX_RANGE_KM) }
     }
     suspend fun setDemoTraffic(demo: Boolean) { store.edit { it[Keys.DEMO_TRAFFIC] = demo } }
+    suspend fun setOrbitDistanceKm(km: Int) {
+        store.edit { it[Keys.ORBIT_DISTANCE_KM] = km.coerceIn(AdsbAircraft.ORBIT_MIN_DISTANCE_KM, AdsbAircraft.ORBIT_MAX_DISTANCE_KM) }
+    }
+    suspend fun setOrbitMinLaps(laps: Int) {
+        store.edit { it[Keys.ORBIT_MIN_LAPS] = laps.coerceIn(1, AdsbAircraft.ORBIT_MAX_LAPS) }
+    }
     suspend fun requestRestart() { store.edit { it[Keys.RESTART_REQUEST] = (it[Keys.RESTART_REQUEST] ?: 0) + 1 } }
 }

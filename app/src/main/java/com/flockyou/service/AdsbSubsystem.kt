@@ -6,6 +6,11 @@ import com.flockyou.adsb.decode.GeoPoint
 import com.flockyou.adsb.live.AdsbLiveSnapshot
 import com.flockyou.adsb.live.AdsbPipeline
 import com.flockyou.adsb.live.AdsbReceiverState
+import com.flockyou.adsb.live.AdsbSourceKind
+import com.flockyou.adsb.detect.AircraftDetectionEngine
+import com.flockyou.adsb.detect.AircraftDetectionFactory
+import com.flockyou.data.AdsbSettings
+import com.flockyou.data.RfPattern
 import com.flockyou.adsb.source.AdsbMessageSource
 import com.flockyou.adsb.source.AdsbSources
 import com.flockyou.adsb.source.DemoAdsbSource
@@ -25,7 +30,11 @@ import kotlinx.coroutines.launch
  * The aircraft receiver in the scanning service (docs/ADSB_RECEIVER.md): follows its settings,
  * runs a message source into the tracker, and publishes a snapshot once a second
  * (ScanningServiceState.adsbLive, sent to the UI as MSG_ADSB_DATA). Aircraft are live state in
- * memory only: nothing is stored, and nothing here becomes a detection row.
+ * memory only. The few that match the surveillance-aircraft rules (watch list, orbit near the
+ * phone: adsb/detect/AircraftDetectionEngine) become detection rows through handleDetection,
+ * like every other sensor's findings, so notification settings, discreet alerts, lock-screen
+ * redaction, ephemeral mode and the automation broadcast all apply. Demo traffic is stored as
+ * test data and never alerts.
  *
  * Sources: the RTL-SDR USB driver is phase 2 and not in this build
  * ([AdsbSources.USB_DRIVER_AVAILABLE]); until then the only source is the developer's demo
@@ -41,6 +50,8 @@ private val DEMO_FALLBACK_CENTRE = GeoPoint(0.0, 0.0)
 private object AdsbRuntime {
     var collectorJob: Job? = null
     var workerJob: Job? = null
+    /** Latest settings, read by the running worker (thresholds change without a restart). */
+    @Volatile var settings: AdsbSettings = AdsbSettings()
 }
 
 /** What the settings ask for; a change restarts the worker. */
@@ -55,6 +66,7 @@ internal fun ScanningService.startAdsbCollector() {
         val self = coroutineContext[Job]
         try {
             combine(repository.settings, ScanningServiceState.isScanning) { settings, scanning ->
+                AdsbRuntime.settings = settings
                 if (!settings.enabled || !scanning) null else AdsbWants(settings.demoTraffic, settings.restartRequest)
             }.distinctUntilChanged().collect { applyAdsbWants(it) }
         } finally {
@@ -92,18 +104,21 @@ private suspend fun ScanningService.runAdsb(wants: AdsbWants) {
         return
     }
     val pipeline = AdsbPipeline()
+    val engine = AircraftDetectionEngine()
     val since = System.currentTimeMillis()
     fun snapshot(state: AdsbReceiverState, error: String? = null) = pipeline.snapshot(
         state = state, source = source.kind, steadyMs = SystemClock.elapsedRealtime(),
         wallMs = System.currentTimeMillis(), receivingSinceWallMs = since.takeIf { state == AdsbReceiverState.RECEIVING },
-        errorText = error
+        errorText = error, flags = synchronized(pipeline) { engine.flagged() }
     )
     try {
         if (wants.demo) awaitDemoLocation()
         coroutineScope {
             val publisher = launch {
                 while (isActive) {
-                    pipeline.setReceiverPosition(currentLocation?.let { GeoPoint(it.latitude, it.longitude) })
+                    val phone = currentLocation?.let { GeoPoint(it.latitude, it.longitude) }
+                    pipeline.setReceiverPosition(phone)
+                    raiseAircraftDetections(pipeline, engine, phone, demo = source.kind == AdsbSourceKind.DEMO)
                     publishAdsb(snapshot(AdsbReceiverState.RECEIVING))
                     delay(SNAPSHOT_INTERVAL_MS)
                 }
@@ -130,3 +145,46 @@ private suspend fun ScanningService.awaitDemoLocation() {
 /** Demo traffic is drawn around the phone so it is on screen; the position is not kept. */
 private fun ScanningService.demoCentre(): GeoPoint =
     currentLocation?.let { GeoPoint(it.latitude, it.longitude) } ?: DEMO_FALLBACK_CENTRE
+
+/**
+ * Surveillance-aircraft rules, once a second: each finding goes to handleDetection, which
+ * stores it (one row per aircraft) and alerts on a new or escalated row only. The pattern
+ * toggles (RfPattern.AIRCRAFT_ORBIT / AIRCRAFT_WATCHLIST) are read here so switched-off rules
+ * cost nothing; handleDetection checks them again.
+ */
+private fun ScanningService.raiseAircraftDetections(
+    pipeline: AdsbPipeline,
+    engine: AircraftDetectionEngine,
+    phone: GeoPoint?,
+    demo: Boolean,
+) {
+    val settings = AdsbRuntime.settings
+    val patterns = currentDetectionSettings.enabledRfPatterns
+    val thresholds = AircraftDetectionEngine.Thresholds(
+        orbitDistanceKm = settings.orbitDistanceKm,
+        orbitMinLaps = settings.orbitMinLaps,
+        orbitEnabled = RfPattern.AIRCRAFT_ORBIT in patterns,
+        watchListEnabled = RfPattern.AIRCRAFT_WATCHLIST in patterns,
+    )
+    if (!thresholds.orbitEnabled && !thresholds.watchListEnabled) return
+    val packs = UserRuleState.packMatcher
+    val findings = try {
+        pipeline.evaluate(engine, phone, SystemClock.elapsedRealtime(), thresholds) { icao -> packs.matchIcao(icao) }
+    } catch (e: Exception) {
+        // A rule must never take the receiver down
+        Log.w(ADSB_TAG, "Aircraft rules failed: ${e.javaClass.simpleName}")
+        return
+    }
+    if (findings.isEmpty()) return
+    val storeDistances = currentPrivacySettings.storeLocationWithDetections
+    val now = System.currentTimeMillis()
+    for (finding in findings) {
+        val detection = AircraftDetectionFactory.toDetection(
+            finding, phone?.lat, phone?.lon, demo = demo, storeDistances = storeDistances, nowWallMs = now
+        )
+        // No address, callsign or position in the log (log rule)
+        Log.w(ADSB_TAG, "Aircraft finding: ${detection.detectionMethod} ${detection.threatLevel}" +
+            (if (finding.raised) " (new or raised)" else " (refresh)") + (if (demo) " [demo]" else ""))
+        serviceScope.launch { handleDetection(detection) }
+    }
+}

@@ -2,6 +2,8 @@ package com.flockyou.adsb.live
 
 import com.flockyou.adsb.decode.AdsbMessage
 import com.flockyou.adsb.decode.GeoPoint
+import com.flockyou.adsb.detect.AircraftDetectionEngine
+import com.flockyou.data.model.ThreatLevel
 import com.flockyou.adsb.track.AircraftState
 import com.flockyou.adsb.track.AircraftTracker
 
@@ -33,6 +35,22 @@ class AdsbPipeline(
         tracker.receiverPosition = position
     }
 
+    /**
+     * Runs the surveillance-aircraft rules on every confirmed aircraft the tracker holds (not
+     * the capped snapshot). The engine is only touched under this lock.
+     */
+    @Synchronized
+    fun evaluate(
+        engine: AircraftDetectionEngine,
+        phone: GeoPoint?,
+        steadyMs: Long,
+        thresholds: AircraftDetectionEngine.Thresholds,
+        watch: (String) -> AircraftDetectionEngine.WatchHit?,
+    ): List<AircraftDetectionEngine.Finding> {
+        tracker.expire(steadyMs)
+        return engine.evaluate(tracker.snapshot(), phone, steadyMs, thresholds, watch)
+    }
+
     @Synchronized
     fun clear() {
         tracker.clear()
@@ -55,10 +73,14 @@ class AdsbPipeline(
         errorText: String? = null,
         maxAircraft: Int = MAX_AIRCRAFT,
         trailPoints: Int = TRAIL_POINTS,
+        /** ICAO hex -> level of the aircraft that are detections (AircraftDetectionEngine.flagged). */
+        flags: Map<String, ThreatLevel> = emptyMap(),
     ): AdsbLiveSnapshot {
         tracker.expire(steadyMs)
         val confirmed = tracker.snapshot()
-        val live = AdsbLiveList.ordered(confirmed.map { toLive(it, steadyMs, wallMs, trailPoints) })
+        val live = AdsbLiveList.ordered(confirmed.map {
+            toLive(it, steadyMs, wallMs, trailPoints).copy(flagLevel = flags[it.icaoHex]?.name)
+        })
         return AdsbLiveSnapshot(
             state = state,
             source = source,

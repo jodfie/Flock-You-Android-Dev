@@ -50,7 +50,8 @@ class DemoAdsbSource(
             Flight(0x000A01, "TEST123", "A3", -30_000.0, -40_000.0, 60.0, 450.0, 34_000),
             Flight(0x000A02, "TEST456", "A3", 25_000.0, 8_000.0, 180.0, 280.0, 12_500, verticalRateFpm = -800),
             Flight(0x000A03, null, "A0", -5_000.0, 30_000.0, 300.0, 310.0, null, positionOnOffS = 45),
-            Flight(0x000A04, "TEST789", "A7", 3_000.0, -2_000.0, 0.0, 95.0, 2_400, AltitudeSource.GNSS, turnDegPerS = 3.0),
+            // Circles a point about 2 km from the centre, so the orbit rule flags it (as demo data)
+            Flight(0x000A04, "TEST789", "A7", 2_000.0, -1_500.0, 0.0, 95.0, 2_400, AltitudeSource.GNSS, turnDegPerS = 3.0),
             Flight(0x000A05, "TEST321", "A3", -8_000.0, -6_000.0, 90.0, 12.0, null, onGround = true),
         )
         var tick = 0L

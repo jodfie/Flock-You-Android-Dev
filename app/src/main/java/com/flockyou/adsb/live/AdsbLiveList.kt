@@ -3,13 +3,15 @@ package com.flockyou.adsb.live
 /**
  * Order and filter of the aircraft list and the map layer. Pure.
  *
- * Order: aircraft with a position first, then those without; inside each group by callsign,
- * then address. Not by "last heard", so rows do not jump every second.
+ * Order: aircraft that are detections first (most serious first), then aircraft with a
+ * position, then those without; inside each group by callsign, then address. Not by "last
+ * heard", so rows do not jump every second.
  */
 object AdsbLiveList {
     fun ordered(aircraft: List<LiveAircraft>): List<LiveAircraft> =
         aircraft.sortedWith(
-            compareBy<LiveAircraft> { !it.hasPosition }
+            compareByDescending<LiveAircraft> { it.flag?.severity ?: -1 }
+                .thenBy { !it.hasPosition }
                 .thenBy { it.callsign == null }
                 .thenBy { it.callsign ?: "" }
                 .thenBy { it.icaoHex }
