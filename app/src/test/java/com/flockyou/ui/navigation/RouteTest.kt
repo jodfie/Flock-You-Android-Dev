@@ -136,7 +136,7 @@ class RouteTest {
 
     @Test
     fun `objects lists every argument-less destination with Phase 2 and 3 routes appended`() {
-        assertEquals(44, Route.objects.size)
+        assertEquals(45, Route.objects.size)
         assertEquals(
             listOf(
                 Route.Home, Route.Detections, Route.Cellular, Route.Flipper,

@@ -56,12 +56,23 @@ class IqAdsbSource(
                 val demod = ModeSDemodulator()
                 stats = demod.stats
                 val buffer = ByteArray(bufferBytes)
+                // One spare byte in front: a read of an odd length leaves half an I/Q pair,
+                // which the demodulator would drop (it takes whole samples) and so lose
+                // I/Q alignment for the rest of the stream. It is carried to the next block.
+                val block = ByteArray(bufferBytes + 1)
+                var carried = -1
                 while (true) {
                     ensureActive()
                     val n = reader.read(buffer)
                     if (n < 0) throw IOException("The receiver stopped sending samples")
                     if (n == 0) continue
-                    demod.feed(buffer, n) { found ->
+                    var length = 0
+                    if (carried >= 0) block[length++] = carried.toByte()
+                    System.arraycopy(buffer, 0, block, length, n)
+                    length += n
+                    carried = if (length % 2 == 1) block[--length].toInt() and 0xFF else -1
+                    if (length == 0) continue
+                    demod.feed(block, length) { found ->
                         val message = AdsbDecoder.decode(found.frame) ?: return@feed
                         onMessage(message, found.repaired)
                     }
