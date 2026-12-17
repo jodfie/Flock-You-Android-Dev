@@ -236,6 +236,14 @@ class AdsbViewModel @Inject constructor(
     /** "Try again" on the status card: the service starts the receiver afresh. */
     fun retry() = edit { requestRestart() }
 
+    /**
+     * Shows Android's USB permission dialog for the attached stick (from the "Allow USB access"
+     * button only). The scanning service sees the grant on its next poll and starts receiving.
+     */
+    fun allowUsb() {
+        com.flockyou.adsb.source.RtlSdrUsb.requestPermission(appContext)
+    }
+
     private fun edit(block: suspend AdsbSettingsRepository.() -> Unit) {
         viewModelScope.launch { repository.block() }
     }

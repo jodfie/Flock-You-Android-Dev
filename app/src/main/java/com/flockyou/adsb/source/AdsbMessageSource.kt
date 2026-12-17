@@ -20,9 +20,9 @@ interface AdsbMessageSource {
 /** What this build can receive with. */
 object AdsbSources {
     /**
-     * The RTL-SDR USB driver (librtlsdr + libusb through the NDK) is phase 2 and is not in
-     * this build. While this is false the receiver pages are shown only for demo traffic,
-     * so nobody is told to plug in a stick that cannot work.
+     * The RTL-SDR USB driver (librtlsdr + libusb through the NDK, [RtlSdrDriver]) is packaged
+     * and loads. While this is false the receiver pages are shown only for demo traffic, so
+     * nobody is told to plug in a stick that cannot work.
      */
-    const val USB_DRIVER_AVAILABLE = false
+    val USB_DRIVER_AVAILABLE: Boolean get() = RtlSdrDriver.available
 }

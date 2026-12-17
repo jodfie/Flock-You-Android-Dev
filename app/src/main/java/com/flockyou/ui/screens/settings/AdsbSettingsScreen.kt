@@ -90,7 +90,8 @@ fun AdsbSettingsScreen(
         onShowOnMapChange = viewModel::setShowOnMap,
         onRangeLimitChange = viewModel::setRangeLimitEnabled,
         onRangeKmChange = viewModel::setRangeLimitKm,
-        onRetry = viewModel::retry
+        onRetry = viewModel::retry,
+        onAllowUsb = viewModel::allowUsb
     )
 }
 

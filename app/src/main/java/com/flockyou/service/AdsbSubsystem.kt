@@ -14,6 +14,10 @@ import com.flockyou.data.RfPattern
 import com.flockyou.adsb.source.AdsbMessageSource
 import com.flockyou.adsb.source.AdsbSources
 import com.flockyou.adsb.source.DemoAdsbSource
+import com.flockyou.adsb.source.IqAdsbSource
+import com.flockyou.adsb.source.RtlSdrDriver
+import com.flockyou.adsb.source.RtlSdrUsb
+import com.flockyou.adsb.source.UsbAdsbReceiver
 import com.flockyou.config.OemFeatureFlags
 import com.flockyou.data.AdsbSettingsRepository
 import kotlinx.coroutines.CancellationException
@@ -36,9 +40,10 @@ import kotlinx.coroutines.launch
  * redaction, ephemeral mode and the automation broadcast all apply. Demo traffic is stored as
  * test data and never alerts.
  *
- * Sources: the RTL-SDR USB driver is phase 2 and not in this build
- * ([AdsbSources.USB_DRIVER_AVAILABLE]); until then the only source is the developer's demo
- * traffic. With the receiver switched on and no source, the state is "No receiver attached".
+ * Sources: an RTL-SDR stick on USB ([RtlSdrUsb], [IqAdsbSource] over [RtlSdrDriver]) or the
+ * developer's demo traffic. The native driver is not in this build yet
+ * ([AdsbSources.USB_DRIVER_AVAILABLE]); without it, or without a stick, the state is "No
+ * receiver attached", and with a stick the app may not use yet "USB permission needed".
  */
 private const val ADSB_TAG = "AdsbSubsystem"
 private const val SNAPSHOT_INTERVAL_MS = 1_000L
@@ -54,8 +59,8 @@ private object AdsbRuntime {
     @Volatile var settings: AdsbSettings = AdsbSettings()
 }
 
-/** What the settings ask for; a change restarts the worker. */
-private data class AdsbWants(val demo: Boolean, val restartRequest: Int)
+/** What the settings ask for; a change restarts the worker (a gain change reopens the stick). */
+private data class AdsbWants(val demo: Boolean, val restartRequest: Int, val gainStep: Int)
 
 /** Follow the receiver settings and the scanning state. */
 internal fun ScanningService.startAdsbCollector() {
@@ -67,7 +72,12 @@ internal fun ScanningService.startAdsbCollector() {
         try {
             combine(repository.settings, ScanningServiceState.isScanning) { settings, scanning ->
                 AdsbRuntime.settings = settings
-                if (!settings.enabled || !scanning) null else AdsbWants(settings.demoTraffic, settings.restartRequest)
+                if (!settings.enabled || !scanning) null else AdsbWants(
+                    demo = settings.demoTraffic,
+                    restartRequest = settings.restartRequest,
+                    // The demo has no tuner: a gain change must not restart its traffic
+                    gainStep = if (settings.demoTraffic) 0 else settings.gainStep,
+                )
             }.distinctUntilChanged().collect { applyAdsbWants(it) }
         } finally {
             // A collector that was replaced must not stop what its successor started
@@ -94,15 +104,62 @@ private fun ScanningService.publishAdsb(snapshot: AdsbLiveSnapshot) {
 }
 
 private suspend fun ScanningService.runAdsb(wants: AdsbWants) {
-    val source: AdsbMessageSource? = when {
-        wants.demo -> DemoAdsbSource(centre = { demoCentre() })
-        // Phase 2: the RTL-SDR source goes here, with its attach and permission states
-        else -> null
+    if (wants.demo) {
+        awaitDemoLocation()
+        runAdsbSource(DemoAdsbSource(centre = { demoCentre() })) { AdsbReceiverState.ERROR }
+    } else {
+        runUsbReceiver()
     }
-    if (source == null) {
-        publishAdsb(AdsbLiveSnapshot(state = AdsbReceiverState.NO_RECEIVER, atWallMs = System.currentTimeMillis()))
-        return
+}
+
+/**
+ * The RTL-SDR stick: wait for one (polling, [RtlSdrUsb.POLL_INTERVAL_MS]) and for the app's USB
+ * permission, then stream from it. Unplugged = back to waiting; any other failure = "Receiver
+ * error" until the user taps Try again (a restart request) or changes the gain.
+ */
+private suspend fun ScanningService.runUsbReceiver() {
+    val context = applicationContext
+    while (true) {
+        val driver = AdsbSources.USB_DRIVER_AVAILABLE
+        val device = if (driver) RtlSdrUsb.find(context) else null
+        val step = UsbAdsbReceiver.step(
+            driverAvailable = driver,
+            stickAttached = device != null,
+            permitted = device != null && RtlSdrUsb.hasPermission(context, device),
+        )
+        if (step is UsbAdsbReceiver.Step.Wait || device == null) {
+            val state = (step as? UsbAdsbReceiver.Step.Wait)?.state ?: AdsbReceiverState.NO_RECEIVER
+            publishAdsb(AdsbLiveSnapshot(state = state, source = AdsbSourceKind.USB, atWallMs = System.currentTimeMillis()))
+            delay(RtlSdrUsb.POLL_INTERVAL_MS)
+            continue
+        }
+        val connection = RtlSdrUsb.open(context, device)
+        if (connection == null) {
+            publishAdsb(AdsbLiveSnapshot(state = AdsbReceiverState.ERROR, source = AdsbSourceKind.USB,
+                errorText = "The stick could not be opened", atWallMs = System.currentTimeMillis()))
+            return
+        }
+        val gainStep = AdsbRuntime.settings.gainStep
+        val ended = try {
+            runAdsbSource(IqAdsbSource(open = { RtlSdrDriver.open(connection.fileDescriptor, gainStep) })) {
+                UsbAdsbReceiver.afterFailure(stillAttached = RtlSdrUsb.isAttached(context, device))
+            }
+        } finally {
+            connection.close()
+        }
+        if (ended == AdsbReceiverState.ERROR) return
+        Log.w(ADSB_TAG, "Aircraft receiver unplugged; waiting for a stick")
     }
+}
+
+/**
+ * Runs [source] into a tracker and the detection rules, publishing a snapshot once a second.
+ * Returns when the source fails, with the state [onFailure] gives (already published).
+ */
+private suspend fun ScanningService.runAdsbSource(
+    source: AdsbMessageSource,
+    onFailure: () -> AdsbReceiverState,
+): AdsbReceiverState {
     val pipeline = AdsbPipeline()
     val engine = AircraftDetectionEngine()
     val since = System.currentTimeMillis()
@@ -112,7 +169,6 @@ private suspend fun ScanningService.runAdsb(wants: AdsbWants) {
         errorText = error, flags = synchronized(pipeline) { engine.flagged() }
     )
     try {
-        if (wants.demo) awaitDemoLocation()
         coroutineScope {
             val publisher = launch {
                 while (isActive) {
@@ -129,11 +185,20 @@ private suspend fun ScanningService.runAdsb(wants: AdsbWants) {
                 publisher.cancel()
             }
         }
+        // A source that returns without failing has nothing more to send
+        publishAdsb(snapshot(AdsbReceiverState.NO_RECEIVER))
+        return AdsbReceiverState.NO_RECEIVER
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {
         Log.w(ADSB_TAG, "Aircraft receiver stopped: ${e.javaClass.simpleName}")
-        publishAdsb(snapshot(AdsbReceiverState.ERROR, e.message ?: e.javaClass.simpleName))
+        val state = onFailure()
+        if (state == AdsbReceiverState.ERROR) {
+            publishAdsb(snapshot(AdsbReceiverState.ERROR, e.message ?: e.javaClass.simpleName))
+        } else {
+            publishAdsb(AdsbLiveSnapshot(state = state, source = source.kind, atWallMs = System.currentTimeMillis()))
+        }
+        return state
     }
 }
 
