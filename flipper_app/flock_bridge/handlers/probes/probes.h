@@ -10,6 +10,7 @@
 #include "../../protocol/flock_protocol.h"
 #include "../../scanners/scheduler/detection_scheduler.h"
 #include "../../helpers/external_radio.h"
+#include "runtime/probe_runtime.h"
 #include <furi_hal_subghz.h>
 
 // ============================================================================
@@ -28,25 +29,14 @@
 #define FLOCK_PROBE_MAX_AIRTIME_MS 5000
 
 static inline void flock_probe_send_error(FlockBridgeApp* app, uint8_t code, const char* message) {
-    furi_mutex_acquire(app->mutex, FuriWaitForever);
-    size_t len = flock_protocol_create_error(code, message, app->tx_buffer, sizeof(app->tx_buffer));
-    if (len > 0) {
-        flock_bridge_send_data(app, app->tx_buffer, len);
-    }
-    furi_mutex_release(app->mutex);
+    probe_runtime_send_error(app, code, message);
 }
 
 // Positive reply: a ProbeDone frame naming the probe being handled
 // (app->probe_current_type, set by the dispatcher). A bare heartbeat cannot be
 // told from the periodic one, so the phone could not confirm completion.
 static inline void flock_probe_send_ok(FlockBridgeApp* app) {
-    furi_mutex_acquire(app->mutex, FuriWaitForever);
-    size_t len = flock_protocol_create_probe_done(
-        app->probe_current_type, app->tx_buffer, sizeof(app->tx_buffer));
-    if (len > 0) {
-        flock_bridge_send_data(app, app->tx_buffer, len);
-    }
-    furi_mutex_release(app->mutex);
+    probe_runtime_send_ok(app);
 }
 
 /**
@@ -56,7 +46,11 @@ static inline void flock_probe_send_ok(FlockBridgeApp* app) {
  *         reply has already been sent).
  */
 static inline bool flock_probe_check_armed(FlockBridgeApp* app) {
-    if (flock_bridge_probes_armed(app)) return true;
+    if (flock_bridge_probes_armed(app)) {
+        // From here on, losing the arm cancels this operation
+        probe_runtime_note_arm_required(app);
+        return true;
+    }
     FURI_LOG_W("FlockProbes", "Probe refused: active probes not armed on Flipper");
     flock_probe_send_error(app, FLOCK_ERR_BUSY,
         "Active probes not armed (Flipper: Settings > Active Probes)");
@@ -82,7 +76,27 @@ static inline bool flock_probe_ext_command(
     case ExtRadioAckOk:
         return true;
     case ExtRadioAckNack:
-        flock_probe_send_error(app, FLOCK_ERR_HARDWARE_FAIL, "External radio rejected command (NACK)");
+        // Pass the radio's reason on: "busy, retry" is not a hardware fault
+        switch (external_radio_get_last_nack_reason(app->external_radio)) {
+        case ExtRadioNackBusy:
+            flock_probe_send_error(app, FLOCK_ERR_BUSY, "External radio busy (scan in progress), retry");
+            break;
+        case ExtRadioNackRateLimited:
+            flock_probe_send_error(app, FLOCK_ERR_BUSY, "External radio transmit rate limit, retry later");
+            break;
+        case ExtRadioNackInvalidParam:
+            flock_probe_send_error(app, FLOCK_ERR_INVALID_PARAM, "External radio rejected the parameters");
+            break;
+        case ExtRadioNackUnsupported:
+            flock_probe_send_error(app, FLOCK_ERR_NOT_IMPLEMENTED, "External radio firmware does not support this");
+            break;
+        case ExtRadioNackNoHardware:
+            flock_probe_send_error(app, FLOCK_ERR_HARDWARE_FAIL, "External radio module not present");
+            break;
+        default:
+            flock_probe_send_error(app, FLOCK_ERR_HARDWARE_FAIL, "External radio rejected command (NACK)");
+            break;
+        }
         return false;
     case ExtRadioAckTimeout:
         flock_probe_send_error(app, FLOCK_ERR_TIMEOUT, "External radio did not acknowledge");
@@ -150,6 +164,7 @@ static inline void flock_probe_ir_release(FlockBridgeApp* app, bool was_parked) 
  * @return FLOCK_ERR_NONE on success, otherwise an error code (and *err_msg).
  */
 uint8_t flock_probe_subghz_tx_async(
+    FlockBridgeApp* app,
     uint32_t frequency,
     FuriHalSubGhzAsyncTxCallback yield,
     void* context,

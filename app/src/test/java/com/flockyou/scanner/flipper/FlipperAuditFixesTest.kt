@@ -5,6 +5,7 @@ import com.flockyou.data.model.SignalStrength
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.nio.ByteBuffer
@@ -61,14 +62,15 @@ class FlipperAuditFixesTest {
         // 0x01 followed by a byte that is no message type: must resync, not wait for 504 bytes
         assertEquals(-1, FlipperProtocol.getExpectedMessageSize(header(1, 0x19, 500)))
         assertEquals(-1, FlipperProtocol.getExpectedMessageSize(header(1, 0x30, 4)))
-        assertEquals(-1, FlipperProtocol.getExpectedMessageSize(header(1, 0x43, 0)))
+        assertEquals(-1, FlipperProtocol.getExpectedMessageSize(header(1, 0x4F, 0)))
+        assertEquals(4, FlipperProtocol.getExpectedMessageSize(header(1, 0x43, 0)))
         assertEquals(-1, FlipperProtocol.getExpectedMessageSize(header(1, 0xFE, 0)))
         assertFalse(FlipperProtocol.hasCompleteMessage(header(1, 0x19, 0)))
     }
 
     @Test
     fun `every protocol message type is still accepted`() {
-        val types = (0x00..0x18) + (0x20..0x22) + listOf(0x40, 0x41, 0x42, 0xFF)
+        val types = (0x00..0x18) + (0x20..0x27) + (0x40..0x48) + listOf(0xFF)
         for (type in types) {
             assertEquals("type $type", 4 + 7, FlipperProtocol.getExpectedMessageSize(header(1, type, 7)))
         }
@@ -147,15 +149,16 @@ class FlipperAuditFixesTest {
     fun `scan interval defaults have one source`() {
         val defaults = FlipperSettings()
         assertEquals(FlipperSettings.DEFAULT_WIFI_SCAN_INTERVAL_SECONDS, defaults.wifiScanIntervalSeconds)
-        assertEquals(FlipperSettings.DEFAULT_SUBGHZ_SCAN_INTERVAL_SECONDS, defaults.subGhzScanIntervalSeconds)
         assertEquals(FlipperSettings.DEFAULT_BLE_SCAN_INTERVAL_SECONDS, defaults.bleScanIntervalSeconds)
         val status = ScanSchedulerStatus()
         assertEquals(defaults.wifiScanIntervalSeconds, status.wifiScanIntervalSeconds)
-        assertEquals(defaults.subGhzScanIntervalSeconds, status.subGhzScanIntervalSeconds)
         assertEquals(defaults.bleScanIntervalSeconds, status.bleScanIntervalSeconds)
         // What an install with nothing stored has always been given
-        assertEquals(listOf(20, 10, 15), listOf(
-            defaults.wifiScanIntervalSeconds, defaults.subGhzScanIntervalSeconds, defaults.bleScanIntervalSeconds
-        ))
+        assertEquals(listOf(20, 15), listOf(defaults.wifiScanIntervalSeconds, defaults.bleScanIntervalSeconds))
+        // Sub-GHz has no interval: the firmware hops continuously, and the loop says so
+        val subGhz = com.flockyou.ui.screens.flipperScanLoops(status).single { it.type == FlipperScanType.SUB_GHZ }
+        assertTrue(subGhz.continuous)
+        assertNull(subGhz.intervalSeconds)
+        assertFalse(subGhz.onDemand)
     }
 }

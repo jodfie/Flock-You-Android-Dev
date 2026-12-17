@@ -87,7 +87,9 @@ class DatabaseMigrationCoverageTest {
         )
         // Nothing but additive statements: no existing table is altered, dropped or rewritten
         assertTrue(normalised.all { it.startsWith("CREATE TABLE IF NOT EXISTS ") || it.startsWith("CREATE INDEX IF NOT EXISTS ") })
-        assertTrue(normalised.none { Regex("\\b(DROP|ALTER|DELETE|UPDATE|INSERT)\\b").containsMatchIn(it) })
+        assertTrue(normalised.none { statement ->
+            listOf("DROP ", "ALTER ", "DELETE ", "UPDATE ", "INSERT ").any(statement::startsWith)
+        })
         // Every column of the entity is created
         for (column in listOf(
             "cellId TEXT NOT NULL", "timestamp INTEGER NOT NULL", "latitude REAL", "longitude REAL", "accuracyM REAL",
@@ -96,6 +98,116 @@ class DatabaseMigrationCoverageTest {
         )) {
             assertTrue("missing column: $column", normalised[0].contains(column))
         }
+    }
+
+    @Test
+    fun `13 to 14 is additive with exact probe tables indices and cascade`() {
+        val statements = mutableListOf<String>()
+        val db = io.mockk.mockk<SupportSQLiteDatabase>(relaxed = true)
+        io.mockk.every { db.execSQL(capture(statements)) } returns Unit
+        registered.single { it.startVersion == 13 && it.endVersion == 14 }.migrate(db)
+
+        val normalised = statements.map { it.trim().replace(Regex("\\s+"), " ") }
+        assertEquals(8, normalised.size)
+        assertTrue(normalised[0].startsWith("CREATE TABLE IF NOT EXISTS probe_runs ("))
+        assertTrue(normalised[4].startsWith("CREATE TABLE IF NOT EXISTS probe_observations ("))
+        assertTrue(normalised[4].contains("FOREIGN KEY(runId) REFERENCES probe_runs(id) ON DELETE CASCADE"))
+        assertEquals(
+            "CREATE UNIQUE INDEX IF NOT EXISTS index_probe_observations_runId_dedupeKey ON probe_observations(runId, dedupeKey)",
+            normalised[5]
+        )
+        for (column in listOf(
+            "id TEXT NOT NULL PRIMARY KEY", "probeId TEXT NOT NULL", "executorKind TEXT NOT NULL",
+            "radioResource TEXT NOT NULL", "ownerKey TEXT NOT NULL", "executionMode TEXT NOT NULL",
+            "schemaVersion INTEGER", "wireOperationId INTEGER", "transportGeneration INTEGER",
+            "lifecycle TEXT NOT NULL", "createdAtMs INTEGER NOT NULL", "updatedAtMs INTEGER NOT NULL",
+            "endedAtMs INTEGER", "cancelRequestedAtMs INTEGER", "writeAcceptedAtMs INTEGER",
+            "workerAcceptedAtMs INTEGER", "transmittedAtMs INTEGER", "completionAckAtMs INTEGER",
+            "effectObservedAtMs INTEGER", "operatorConfirmedAtMs INTEGER", "operatorEffect TEXT NOT NULL",
+            "parametersJson TEXT NOT NULL", "authorizationTimestampMs INTEGER NOT NULL",
+            "authorizationExpiresAtMs INTEGER NOT NULL", "authorizationTokenHash TEXT", "authorizationNote TEXT",
+            "latitude REAL", "longitude REAL", "firmwareIdentity TEXT", "probeSchemaVersion INTEGER",
+            "implementedProbesMask INTEGER", "externalRadioProtocolVersion INTEGER",
+            "externalCapabilitiesMask INTEGER", "armStateKnown INTEGER NOT NULL", "probesArmed INTEGER",
+            "armRemainingMs INTEGER", "statusCapturedAtMs INTEGER", "terminalErrorCode INTEGER",
+            "terminalDetail TEXT", "observationCount INTEGER NOT NULL",
+            "observationPayloadBytes INTEGER NOT NULL", "observationsDropped INTEGER NOT NULL"
+        )) {
+            assertTrue("missing run column: $column", normalised[0].contains(column))
+        }
+        for (column in listOf(
+            "id TEXT NOT NULL PRIMARY KEY", "runId TEXT NOT NULL", "phase TEXT NOT NULL",
+            "kind TEXT NOT NULL", "outcome TEXT NOT NULL", "correlation TEXT NOT NULL",
+            "receivedAtMs INTEGER NOT NULL", "firmwareUptimeMs INTEGER", "detectionId TEXT",
+            "captureId TEXT", "payloadJson TEXT NOT NULL", "payloadBytes INTEGER NOT NULL", "dedupeKey TEXT NOT NULL"
+        )) {
+            assertTrue("missing observation column: $column", normalised[4].contains(column))
+        }
+        assertTrue(normalised.all { it.startsWith("CREATE TABLE IF NOT EXISTS ") || it.startsWith("CREATE INDEX IF NOT EXISTS ") || it.startsWith("CREATE UNIQUE INDEX IF NOT EXISTS ") })
+        assertTrue(normalised.none { statement ->
+            listOf("DROP ", "ALTER ", "DELETE ", "UPDATE ", "INSERT ").any(statement::startsWith)
+        })
+        assertEquals(3, normalised.count { it.startsWith("CREATE INDEX IF NOT EXISTS index_probe_runs_") })
+        assertEquals(2, normalised.count { it.startsWith("CREATE INDEX IF NOT EXISTS index_probe_observations_") })
+    }
+
+    @Test
+    fun `14 to 15 only creates the tracker sightings table and its index`() {
+        val statements = mutableListOf<String>()
+        val db = io.mockk.mockk<SupportSQLiteDatabase>(relaxed = true)
+        io.mockk.every { db.execSQL(capture(statements)) } returns Unit
+        registered.single { it.startVersion == 14 && it.endVersion == 15 }.migrate(db)
+
+        val normalised = statements.map { it.trim().replace(Regex("\\s+"), " ") }
+        assertEquals(2, normalised.size)
+        assertTrue(normalised[0].startsWith("CREATE TABLE IF NOT EXISTS tracker_sightings ("))
+        assertEquals(
+            "CREATE INDEX IF NOT EXISTS index_tracker_sightings_timestamp ON tracker_sightings(timestamp)",
+            normalised[1]
+        )
+        // Every column of TrackerSightingEntity, with the type and nullability Room expects
+        for (column in listOf(
+            "id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL", "mac TEXT NOT NULL", "deviceType TEXT NOT NULL",
+            "family TEXT NOT NULL", "timestamp INTEGER NOT NULL", "rssi INTEGER NOT NULL",
+            "latitude REAL", "longitude REAL", "accuracyM REAL", "lastMotionAt INTEGER"
+        )) {
+            assertTrue("missing column: $column", normalised[0].contains(column))
+        }
+        for (nullable in listOf("latitude REAL", "longitude REAL", "accuracyM REAL", "lastMotionAt INTEGER")) {
+            assertFalse("$nullable must be nullable", normalised[0].contains("$nullable NOT NULL"))
+        }
+        assertTrue(normalised.none { statement ->
+            listOf("DROP ", "ALTER ", "DELETE ", "UPDATE ", "INSERT ").any(statement::startsWith)
+        })
+    }
+
+    @Test
+    fun `15 to 16 only adds the WiFi place table with the columns and indices of its entity`() {
+        val statements = mutableListOf<String>()
+        val db = io.mockk.mockk<SupportSQLiteDatabase>(relaxed = true)
+        io.mockk.every { db.execSQL(capture(statements)) } returns Unit
+        registered.single { it.startVersion == 15 && it.endVersion == 16 }.migrate(db)
+
+        val normalised = statements.map { it.trim().replace(Regex("\\s+"), " ") }
+        assertEquals(3, normalised.size)
+        // Exactly what Room generates for WifiPlaceSightingEntity: a difference fails
+        // Room's schema validation when the migrated database is opened
+        assertEquals(
+            "CREATE TABLE IF NOT EXISTS wifi_place_sightings ( " +
+                "id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, bssid TEXT NOT NULL, " +
+                "latitude REAL NOT NULL, longitude REAL NOT NULL, firstSeen INTEGER NOT NULL, " +
+                "lastSeen INTEGER NOT NULL, sightingCount INTEGER NOT NULL, lastRssi INTEGER NOT NULL )",
+            normalised[0]
+        )
+        assertEquals(
+            "CREATE INDEX IF NOT EXISTS index_wifi_place_sightings_bssid ON wifi_place_sightings(bssid)",
+            normalised[1]
+        )
+        assertEquals(
+            "CREATE INDEX IF NOT EXISTS index_wifi_place_sightings_lastSeen ON wifi_place_sightings(lastSeen)",
+            normalised[2]
+        )
+        assertEquals(WifiPlaceSightingMigration.FROM + 1, WifiPlaceSightingMigration.TO)
     }
 
     @Test

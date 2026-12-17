@@ -16,7 +16,11 @@
 
 #define TAG "FlockDetection"
 
-void on_subghz_detection(const FlockSubGhzDetection* detection, void* context) {
+void on_subghz_detection(
+    const FlockSubGhzDetection* detection,
+    uint8_t signal_type,
+    const FlockSubGhzIdentity* identity,
+    void* context) {
     FlockBridgeApp* app = context;
     if (!app || !detection) return;
 
@@ -26,7 +30,7 @@ void on_subghz_detection(const FlockSubGhzDetection* detection, void* context) {
     // Use lightweight single-detection serializer (avoids ~500 byte stack alloc)
     uint32_t timestamp = furi_get_tick() / 1000;
     size_t len = flock_protocol_serialize_single_subghz(
-        timestamp, detection, app->tx_buffer, sizeof(app->tx_buffer));
+        timestamp, detection, signal_type, identity, app->tx_buffer, sizeof(app->tx_buffer));
     if (len > 0) {
         flock_bridge_send_data(app, app->tx_buffer, len);
     }
@@ -34,14 +38,19 @@ void on_subghz_detection(const FlockSubGhzDetection* detection, void* context) {
     furi_mutex_release(app->mutex);
 }
 
-void on_subghz_scan_status(const FlockSubGhzScanStatus* status, void* context) {
+void on_subghz_scan_status(
+    const FlockSubGhzScanStatus* status,
+    const FlockSubGhzFloor* floor,
+    void* context) {
     FlockBridgeApp* app = context;
     if (!app || !status) return;
 
     furi_mutex_acquire(app->mutex, FuriWaitForever);
 
-    // FlockSubGhzScanStatus is small (~28 bytes), safe on stack
-    size_t len = flock_protocol_serialize_subghz_status(status, app->tx_buffer, sizeof(app->tx_buffer));
+    // FlockSubGhzScanStatus is small (~28 bytes), safe on stack. With a floor
+    // the status carries the floor tail (flock_protocol.h).
+    size_t len = flock_protocol_serialize_subghz_status_with_floor(
+        status, floor, app->tx_buffer, sizeof(app->tx_buffer));
     if (len > 0) {
         flock_bridge_send_data(app, app->tx_buffer, len);
     }
@@ -59,6 +68,21 @@ void on_subghz_decoded(const FlockSubGhzDetection* detection, const char* decode
     uint32_t timestamp = furi_get_tick() / 1000;
     size_t len = flock_protocol_serialize_subghz_decoded(
         timestamp, detection, decoded_text, app->tx_buffer, sizeof(app->tx_buffer));
+    if (len > 0) {
+        flock_bridge_send_data(app, app->tx_buffer, len);
+    }
+
+    furi_mutex_release(app->mutex);
+}
+
+void on_subghz_activity(const FlockSubGhzActivity* activity, void* context) {
+    FlockBridgeApp* app = context;
+    if (!app || !activity) return;
+
+    furi_mutex_acquire(app->mutex, FuriWaitForever);
+
+    size_t len = flock_protocol_serialize_subghz_activity(
+        activity, app->tx_buffer, sizeof(app->tx_buffer));
     if (len > 0) {
         flock_bridge_send_data(app, app->tx_buffer, len);
     }
@@ -84,9 +108,9 @@ void on_ble_detection(const FlockBleDevice* device, void* context) {
     furi_mutex_release(app->mutex);
 }
 
-void on_wifi_detection(const FlockWifiNetwork* network, void* context) {
+bool on_wifi_detection(const FlockWifiNetwork* network, void* context) {
     FlockBridgeApp* app = context;
-    if (!app || !network) return;
+    if (!app || !network) return true;
 
     furi_mutex_acquire(app->mutex, FuriWaitForever);
     app->wifi_scan_count++;
@@ -95,9 +119,9 @@ void on_wifi_detection(const FlockWifiNetwork* network, void* context) {
     uint32_t timestamp = furi_get_tick() / 1000;
     size_t len = flock_protocol_serialize_single_wifi(
         timestamp, network, app->tx_buffer, sizeof(app->tx_buffer));
-    if (len > 0) {
-        flock_bridge_send_data(app, app->tx_buffer, len);
-    }
+    // A dropped frame (TX queue full, no link) is retried by the scanner on the
+    // network's next sighting: WiFi networks are reported only when new or changed.
+    bool delivered = len == 0 || flock_bridge_send_data(app, app->tx_buffer, len);
 
     furi_mutex_release(app->mutex);
 
@@ -106,6 +130,7 @@ void on_wifi_detection(const FlockWifiNetwork* network, void* context) {
     if (app->wips_engine) {
         flock_wips_engine_analyze_network(app->wips_engine, network);
     }
+    return delivered;
 }
 
 void on_wips_alert(const FlockWipsAlert* alert, void* context) {

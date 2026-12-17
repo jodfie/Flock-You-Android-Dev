@@ -7,6 +7,8 @@
  */
 
 #include "subghz_scanner.h"
+#include "subghz_activity.h"
+#include "protocols/flock_subghz_protocols.h"
 #include <lib/subghz/subghz_tx_rx_worker.h>
 #include <lib/subghz/receiver.h>
 #include <lib/subghz/transmitter.h>
@@ -109,6 +111,25 @@ struct SubGhzScanner {
     // Preset cycling
     SubGhzPresetType current_preset;
     bool multi_preset_mode;           // Cycle through presets automatically
+    // Custom CC1101 register table of a listener profile (NULL = the stock
+    // preset of current_preset). Points at static data owned by the profile.
+    const uint8_t* custom_preset_data;
+
+    // Listener profile options (subghz_scanner_set_listener). Written under
+    // `mutex`, read by the worker.
+    SubGhzProtocolFlag decoder_filter;   // Receiver filter (default: Decodable)
+    volatile bool listener_active;       // A listener profile is set
+    volatile bool forward_all_text;      // Forward remote-protocol text too
+
+    // Registry given to the environment: the SDK registry, or a merge with
+    // the extra decoders (protocols/flock_subghz_protocols.h). Released after
+    // the environment is freed.
+    const SubGhzProtocolRegistry* registry;
+
+    // RSSI sink of an activity profile (NULL = none). Written under `mutex`,
+    // read by the worker. Owned by the scheduler, which frees it only after
+    // this scanner has been freed.
+    SubGhzActivity* volatile activity;
 
     // Decode protection - prevent frequency hop during active decode.
     // Written by the worker thread, read (and cleared) by the scheduler.
@@ -132,6 +153,13 @@ struct SubGhzScanner {
     volatile uint32_t high_rssi_start;   // Start of the current strong-carrier streak (restarts on a valid decode)
     volatile uint32_t high_rssi_first;   // When the carrier first appeared on this visit (bounds the hop hold)
     volatile bool jamming_detected;
+
+    // Noise floor of the current visit (subghz_scanner_get_visit_floor).
+    // Written by the worker, read by the scheduler, both under `mutex`.
+    int8_t visit_floor_dbm;      // Lowest RSSI sampled (valid when visit_samples > 0)
+    uint8_t visit_samples;       // Samples behind it, saturating
+    uint8_t visit_decodes;       // Frames decoded during the visit, saturating
+    bool visit_settled;          // The first sample after a retune was skipped
 
     // Thread
     FuriThread* worker_thread;

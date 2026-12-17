@@ -37,13 +37,34 @@
 // typed text on the USB port does not switch the log off.
 static bool usb_host_active = false;
 
+// On the C5's native USB (HWCDC, "USB CDC On Boot") a write into a full TX
+// buffer waits up to 100 ms per call when a host has the port open but does
+// not read it (a serial monitor left paused, a phone that enumerated the
+// port), which stalled the radios and the Flipper UART. There, log text is
+// written only as far as the buffer has room and the rest is dropped. A UART
+// (classic ESP32) drains on its own, so it keeps the plain blocking write.
 class FlockDebugPort : public Print {
 public:
     size_t write(uint8_t c) override {
-        return usb_host_active ? 1 : USB_SERIAL.write(c);
+        if (usb_host_active) return 1;
+#if ARDUINO_USB_CDC_ON_BOOT
+        if (USB_SERIAL.availableForWrite() <= 0) return 1;
+#endif
+        USB_SERIAL.write(c);
+        return 1;
     }
     size_t write(const uint8_t* buffer, size_t size) override {
-        return usb_host_active ? size : USB_SERIAL.write(buffer, size);
+        if (usb_host_active) return size;
+#if ARDUINO_USB_CDC_ON_BOOT
+        int room = USB_SERIAL.availableForWrite();
+        if (room <= 0) return size;
+        if ((size_t)room < size) {
+            USB_SERIAL.write(buffer, (size_t)room);
+            return size;
+        }
+#endif
+        USB_SERIAL.write(buffer, size);
+        return size;
     }
 };
 
@@ -111,7 +132,8 @@ enum Command {
     CMD_BLE_SET_CHANNEL = 0x32,  // not implemented (NACK)
 
     // nRF24 specific commands (0x40-0x4F), multi-board only
-    CMD_NRF24_SNIFF_START = 0x40,
+    CMD_NRF24_SNIFF_START = 0x40,  // no payload / [0]: directed (one address, one channel);
+                                   // [1]: promiscuous sweep (CAP_NRF24_PROMISC), receive only
     CMD_NRF24_SNIFF_STOP = 0x41,
     CMD_NRF24_SET_CHANNEL = 0x42,
     CMD_NRF24_SET_ADDRESS = 0x43,
@@ -152,6 +174,7 @@ enum Response {
     RESP_NRF24_PACKET = 0x40,
     RESP_NRF24_SNIFF_DONE = 0x41,
     RESP_NRF24_TX_DONE = 0x42,
+    RESP_NRF24_DEVICE = 0x43,  // promiscuous sniffer: Nrf24DeviceRecord (flock_nrf24_promisc.h)
 };
 
 // Radio types (ExternalRadioType in external_radio.h)
@@ -177,6 +200,12 @@ enum RadioType {
 #define CAP_NRF24_SNIFF    (1 << 8)
 #define CAP_NRF24_INJECT   (1 << 9)
 #define CAP_NRF24_MOUSEJACK (1 << 10) // never advertised since 2.2.0
+// (1 << 11) is EXT_RADIO_CAP_ZIGBEE on the Flipper: not used by this firmware
+#define CAP_WIFI_5GHZ      (1 << 12)  // dual-band chip: scan and monitor cover 5 GHz
+// CMD_NRF24_SNIFF_START [1] really sweeps promiscuously and reports
+// RESP_NRF24_DEVICE (FlockMulti >= 2.4.0). CAP_NRF24_SNIFF alone is also set
+// by older firmware, whose sniffer only listens on one configured address.
+#define CAP_NRF24_PROMISC  (1 << 13)
 
 // Why a command was refused: second byte of the NACK payload
 // (ExtRadioNackReason in external_radio.h). Legacy firmware sends no reason.

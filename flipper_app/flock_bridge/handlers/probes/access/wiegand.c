@@ -5,6 +5,7 @@
  */
 
 #include "../probes.h"
+#include "../../passive/passive.h"
 #include <furi.h>
 #include <furi_hal_gpio.h>
 
@@ -51,6 +52,17 @@ void handle_wiegand_replay_tx(FlockBridgeApp* app, const uint8_t* buffer, size_t
         return;
     }
 
+    // D0 is PC0, the pin the inductive-loop listener counts edges on
+    // (handlers/passive/passive_gpio.c). Driving it while that listener runs
+    // would push current into whatever feeds the pin and corrupt its
+    // measurement: refuse until the listener is stopped.
+    if (flock_passive_gpio_is_listening()) {
+        FURI_LOG_W(TAG, "Wiegand refused: loop listener holds PC0");
+        flock_probe_send_error(app, FLOCK_ERR_BUSY,
+            "PC0 in use by the loop listener - stop it first");
+        return;
+    }
+
     const uint8_t total_bits = wiegand_payload.bit_length;
     const uint8_t data_bits = fc_bits + cn_bits;  // total_bits - 2
     const uint8_t half = data_bits / 2;
@@ -86,6 +98,7 @@ void handle_wiegand_replay_tx(FlockBridgeApp* app, const uint8_t* buffer, size_t
 
     // Transmit Wiegand data, MSB first
     for (int bit = total_bits - 1; bit >= 0; bit--) {
+        if (probe_runtime_cancel_requested(app)) break;
         const GpioPin* pin = (wiegand_data & (1ULL << bit)) ? &gpio_ext_pc1 : &gpio_ext_pc0;
         furi_hal_gpio_write(pin, false);
         furi_delay_us(PULSE_WIDTH_US);

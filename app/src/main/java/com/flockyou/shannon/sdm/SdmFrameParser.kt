@@ -47,10 +47,14 @@ class SdmFrameParser {
         // Common data commands (sdm_common_data)
         const val COMMON_SIGNALING_INFO = 0x03
         const val COMMON_MULTI_SIGNALING_INFO = 0x06
+        /** 5G RRC; SCAT `COMMON_NR_RRC_SIGNALING_INFO`. Layout undocumented: sampled, not decoded ([RecordSampler]). */
+        const val COMMON_NR_RRC_SIGNALING_INFO = 0x08
         const val COMMON_NR_NAS_SIGNALING_INFO = 0x09
 
         // LTE data commands (sdm_lte_data)
         const val LTE_NAS_EMM_MESSAGE = 0x5A
+        /** LTE RRC message as sent over the air; SCAT `LTE_RRC_OTA_PACKET`. Decoded by [LteRrcParser]. */
+        const val LTE_RRC_OTA_PACKET = 0x52
 
         private const val MAX_PENDING = 2 * (0xFFFF + 2)
     }
@@ -195,12 +199,14 @@ class SdmFrame(
         get() = isSignaling(group, command)
 
     companion object {
-        /** True for the (group, command) pairs that carry layer-3 signalling this app decodes. */
+        /** True for the (group, command) pairs that carry signalling this app decodes (layer 3, and LTE RRC). */
         fun isSignaling(group: Int, command: Int): Boolean = when (group) {
-            SdmFrameParser.GROUP_LTE -> command == SdmFrameParser.LTE_NAS_EMM_MESSAGE
+            SdmFrameParser.GROUP_LTE ->
+                command == SdmFrameParser.LTE_NAS_EMM_MESSAGE || command == SdmFrameParser.LTE_RRC_OTA_PACKET
             SdmFrameParser.GROUP_COMMON ->
                 command == SdmFrameParser.COMMON_SIGNALING_INFO ||
                     command == SdmFrameParser.COMMON_MULTI_SIGNALING_INFO ||
+                    command == SdmFrameParser.COMMON_NR_RRC_SIGNALING_INFO ||
                     command == SdmFrameParser.COMMON_NR_NAS_SIGNALING_INFO
             else -> false
         }

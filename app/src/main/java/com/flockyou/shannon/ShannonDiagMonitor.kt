@@ -22,8 +22,9 @@ import kotlin.concurrent.thread
 
 /**
  * Monitors the Samsung Shannon modem diagnostic interface (/dev/umts_dm0)
- * for NAS signalling events that indicate IMSI catcher presence (the session asks for NAS
- * items only; no RRC).
+ * for signalling events that indicate IMSI catcher presence. The session asks for NAS /
+ * layer-3 messages and LTE RRC messages; of RRC only the connection release and the security
+ * mode command are decoded ([LteRrcParser]). [ShannonAnomalyRules] decides which events are anomalies.
  *
  * This monitor follows the same lifecycle pattern as CellularMonitor:
  * - Constructor takes a Context and optional error callback
@@ -63,6 +64,7 @@ class ShannonDiagMonitor(
         /** Longest a new run waits for the previous run's stop commands (a node write can block) */
         private const val STOP_JOIN_TIMEOUT_MS = 5_000L
         private const val MAX_ANOMALIES_RETAINED = 200
+        private const val MAX_SIGNALLING_NOTES = 40
         private const val STATS_LOG_INTERVAL_MS = 15 * 60 * 1000L
         private const val STATS_PUBLISH_INTERVAL_MS = 1_000L
         private const val DETECTOR_NAME = "Shannon Diagnostics"
@@ -105,6 +107,13 @@ class ShannonDiagMonitor(
     @Volatile private var stopThread: Thread? = null
     private val frameParser = SdmFrameParser()
     private val nasParser = NasMessageParser()
+    private val rrcParser = LteRrcParser()
+    private val nrRrcSampler = com.flockyou.shannon.sdm.RecordSampler()
+    private val nrRrcParser = com.flockyou.shannon.sdm.NrRrcParser()
+    private val anomalyRules = ShannonAnomalyRules()
+
+    // Decoded signalling messages with what the rules made of them, newest first
+    private val signallingLog = java.util.concurrent.ConcurrentLinkedDeque<ShannonSignallingNote>()
     private val reconnect = ShannonReconnectTracker(DIAG_DEVICE_PATH)
 
     // Open diagnostic stream, kept so stopMonitoring() can close it and unblock read()
@@ -169,6 +178,7 @@ class ShannonDiagMonitor(
         _statusDetail.value = null
         frameParser.reset()
         nasParser.reset()
+        publishOverdue(anomalyRules.reset())
         registerRadioEventReceiver()
         startReadLoop()
     }
@@ -286,6 +296,7 @@ class ShannonDiagMonitor(
                 publish(decision)
                 frameParser.reset()
                 nasParser.reset()
+                publishOverdue(anomalyRules.reset())
 
                 // Wait out the delay, or less when a radio event asks for an attempt
                 waitingHealth = decision.health
@@ -345,6 +356,10 @@ class ShannonDiagMonitor(
             var lastDataAt = SystemClock.elapsedRealtime()
             var noDataAnnounced = false
             var emptyReads = 0L
+            // Refreshes of the item selections: time of the last one, and how many went unanswered
+            var lastRefreshAt = lastDataAt
+            var unansweredRefreshes = 0
+            var refreshes = 0L
             val sessionOpenedAt = SystemClock.elapsedRealtime()
             var lastHeartbeatAt = sessionOpenedAt
             while (isActive) {
@@ -361,7 +376,8 @@ class ShannonDiagMonitor(
                         bytes = bytesTotal,
                         framesDecoded = frameParser.framesDecoded,
                         framesCorrupt = frameParser.framesCorrupt,
-                        emptyReads = emptyReads
+                        emptyReads = emptyReads,
+                        refreshes = refreshes
                     ))
                     // Counters and frame types on the same cadence: the first stats line is
                     // written after a single read, so it says little about a running session
@@ -399,6 +415,9 @@ class ShannonDiagMonitor(
                     }
                 } else 0
 
+                // A held IMSI request whose outcome is overdue is reported at its full rating
+                publishOverdue(anomalyRules.flush(System.currentTimeMillis()))
+
                 if (bytesRead <= 0) {
                     // Readable but empty (for example another reader took the frame): no spin
                     if (ready > 0) {
@@ -406,6 +425,27 @@ class ShannonDiagMonitor(
                         Thread.sleep(EMPTY_READ_PAUSE_MS)
                     }
                     val silentFor = SystemClock.elapsedRealtime() - lastDataAt
+                    if (logging) {
+                        val sinceRefresh = SystemClock.elapsedRealtime() - lastRefreshAt
+                        when (ShannonStreamRefresh.action(silentFor, sinceRefresh, unansweredRefreshes)) {
+                            ShannonStreamRefresh.Action.REFRESH -> {
+                                try {
+                                    for (packet in SdmCommands.refreshSequence()) stream.write(packet)
+                                } catch (e: IOException) {
+                                    return endWithCause(access, bytesTotal, "item selection refresh failed: ${e.message ?: "I/O error"}")
+                                }
+                                lastRefreshAt = SystemClock.elapsedRealtime()
+                                unansweredRefreshes++
+                                refreshes++
+                            }
+                            ShannonStreamRefresh.Action.RESTART -> return endWithCause(
+                                access, bytesTotal,
+                                "the modem stopped answering item selections ($unansweredRefreshes in a row, " +
+                                    "no byte for ${silentFor / 1000}s)"
+                            )
+                            ShannonStreamRefresh.Action.NONE -> Unit
+                        }
+                    }
                     when (ShannonNoDataWatch.action(silentFor, noDataAnnounced || bytesTotal > 0L)) {
                         ShannonNoDataWatch.Action.ANNOUNCE -> {
                             noDataAnnounced = true
@@ -431,6 +471,7 @@ class ShannonDiagMonitor(
                     continue
                 }
                 lastDataAt = SystemClock.elapsedRealtime()
+                unansweredRefreshes = 0
 
                 if (bytesTotal == 0L) {
                     // Frame header bytes only (sync, length, type): enough to check framing
@@ -451,8 +492,20 @@ class ShannonDiagMonitor(
 
                 var gotEvent = false
                 for (frame in frames) {
-                    val event = nasParser.parse(frame)
-                    if (event != null) {
+                    val found = if (frame.command == SdmFrameParser.LTE_RRC_OTA_PACKET &&
+                        frame.group == SdmFrameParser.GROUP_LTE
+                    ) {
+                        rrcParser.parseAll(frame)
+                    } else if (frame.command == SdmFrameParser.COMMON_NR_RRC_SIGNALING_INFO &&
+                        frame.group == SdmFrameParser.GROUP_COMMON
+                    ) {
+                        // The sampler stays: the record layout was worked out on one modem only
+                        nrRrcSampler.note(frame.payload)
+                        listOfNotNull(nrRrcParser.parseRecord(frame.payload, frame.timestamp))
+                    } else {
+                        listOfNotNull(nasParser.parse(frame))
+                    }
+                    for (event in found) {
                         eventsParsed++
                         gotEvent = true
                         _events.tryEmit(event)
@@ -500,7 +553,7 @@ class ShannonDiagMonitor(
         try {
             for (packet in SdmCommands.startSequence()) stream.write(packet)
             sessionStarted = true
-            Log.w(TAG, "SDM session started (NAS signalling items only)")
+            Log.w(TAG, "SDM session started (NAS and LTE RRC signalling items only)")
         } catch (e: IOException) {
             Log.w(TAG, "Could not send SDM start commands: ${e.message}")
         }
@@ -527,8 +580,37 @@ class ShannonDiagMonitor(
     // ==================== Event Processing ====================
 
     private fun processEvent(event: NasSignalingEvent) {
-        val anomaly = convertToAnomaly(event) ?: return
+        val verdict = anomalyRules.evaluate(event)
+        val outcome = if (verdict.anomalies.isEmpty()) {
+            "Not an anomaly: ${verdict.reason}"
+        } else {
+            verdict.anomalies.joinToString("; ") { "${it.severity.displayName} anomaly (${it.type.displayName})" } +
+                ": ${verdict.reason}"
+        }
+        val summary = ShannonAnomalyRules.summary(event)
+        signallingLog.addFirst(ShannonSignallingNote(event.wallClockMs, summary, outcome))
+        // Log.i is stripped from release builds (proguard-rules.pro), so this is a warning like the statistics line
+        Log.w(TAG, "SDM signalling: $summary -> $outcome")
+        while (signallingLog.size > MAX_SIGNALLING_NOTES) signallingLog.removeLast()
+        verdict.anomalies.forEach(::publishAnomaly)
+    }
 
+    /** A held IMSI request whose outcome never came, or whose session ended: reported at its full rating. */
+    private fun publishOverdue(anomaly: ShannonAnomaly?) {
+        anomaly ?: return
+        signallingLog.addFirst(
+            ShannonSignallingNote(
+                System.currentTimeMillis(),
+                "Outcome of the IMSI request",
+                "${anomaly.severity.displayName} anomaly (${anomaly.type.displayName}): ${anomaly.details["outcome"] ?: "no outcome seen"}"
+            )
+        )
+        while (signallingLog.size > MAX_SIGNALLING_NOTES) signallingLog.removeLast()
+        publishAnomaly(anomaly)
+        updateStatistics()
+    }
+
+    private fun publishAnomaly(anomaly: ShannonAnomaly) {
         val current = _anomalies.value.toMutableList()
         current.add(0, anomaly)
 
@@ -539,93 +621,6 @@ class ShannonDiagMonitor(
 
         _anomalies.value = current
         Log.w(TAG, "SHANNON ANOMALY: ${anomaly.type.displayName} - ${anomaly.description}")
-    }
-
-    /**
-     * Convert a NAS signaling event into a ShannonAnomaly if it represents
-     * a security concern.
-     */
-    private fun convertToAnomaly(event: NasSignalingEvent): ShannonAnomaly? {
-        return when (event) {
-            is NasSignalingEvent.SecurityModeCommand -> {
-                if (event.cipherAlgorithm.isNullCipher) {
-                    ShannonAnomaly(
-                        id = UUID.randomUUID().toString(),
-                        timestamp = event.wallClockMs,
-                        type = ShannonAnomalyType.NULL_CIPHER,
-                        severity = ShannonSeverity.CRITICAL,
-                        confidence = 1.0f,
-                        description = "Null cipher ${event.cipherAlgorithm.displayName} negotiated via ${event.authType.displayName}. " +
-                                "All traffic is unencrypted and can be intercepted.",
-                        details = mapOf(
-                            "cipher" to event.cipherAlgorithm.displayName,
-                            "integrity" to (event.integrityAlgorithm?.displayName ?: "N/A"),
-                            "rat" to event.authType.displayName
-                        )
-                    )
-                } else null
-            }
-            is NasSignalingEvent.IdentityRequest -> {
-                if (event.identityType == IdentityType.IMSI) {
-                    ShannonAnomaly(
-                        id = UUID.randomUUID().toString(),
-                        timestamp = event.wallClockMs,
-                        type = ShannonAnomalyType.IMSI_PAGING,
-                        severity = ShannonSeverity.CRITICAL,
-                        confidence = 0.85f,
-                        description = "Network requested IMSI identity via ${event.authType.displayName}. " +
-                                "Legitimate networks use TMSI/GUTI. This is a strong IMSI catcher indicator.",
-                        details = mapOf(
-                            "identityType" to event.identityType.displayName,
-                            "rat" to event.authType.displayName
-                        )
-                    )
-                } else null
-            }
-            is NasSignalingEvent.SilentSms -> {
-                ShannonAnomaly(
-                    id = UUID.randomUUID().toString(),
-                    timestamp = event.wallClockMs,
-                    type = ShannonAnomalyType.SILENT_SMS,
-                    severity = ShannonSeverity.HIGH,
-                    confidence = 0.85f,
-                    description = "Silent SMS (Type 0) received. This message is invisible to the user " +
-                            "and is used by law enforcement to confirm device location.",
-                    details = emptyMap()
-                )
-            }
-            is NasSignalingEvent.Forced2gRedirect -> {
-                ShannonAnomaly(
-                    id = UUID.randomUUID().toString(),
-                    timestamp = event.wallClockMs,
-                    type = ShannonAnomalyType.FORCED_2G,
-                    severity = ShannonSeverity.HIGH,
-                    confidence = 0.85f,
-                    description = "Forced redirect from ${event.sourceRat} to 2G (GSM). " +
-                            "2G has weaker encryption and is easier to intercept.",
-                    details = mapOf("sourceRat" to event.sourceRat)
-                )
-            }
-            is NasSignalingEvent.AuthenticationRequest -> {
-                if (!event.isRandValid || !event.isAutnValid) {
-                    ShannonAnomaly(
-                        id = UUID.randomUUID().toString(),
-                        timestamp = event.wallClockMs,
-                        type = ShannonAnomalyType.AUTH_ANOMALY,
-                        severity = ShannonSeverity.MEDIUM,
-                        confidence = 0.6f,
-                        description = "Authentication request with anomalous parameters via ${event.authType.displayName}. " +
-                                "RAND valid: ${event.isRandValid}, AUTN valid: ${event.isAutnValid}.",
-                        details = mapOf(
-                            "randValid" to event.isRandValid.toString(),
-                            "autnValid" to event.isAutnValid.toString(),
-                            "rat" to event.authType.displayName
-                        )
-                    )
-                } else null
-            }
-            is NasSignalingEvent.RegistrationReject -> null // Context-dependent, not standalone anomaly
-        }
     }
 
     private fun updateStatistics() {
@@ -640,7 +635,13 @@ class ShannonDiagMonitor(
             lteNasPdus = seen[NasPduLocator.Layout.EPS_MM] ?: 0L,
             nrNasPdus = seen[NasPduLocator.Layout.FIVEG_MM] ?: 0L,
             gsmUmtsPdus = (seen[NasPduLocator.Layout.GSM_MM] ?: 0L) + (seen[NasPduLocator.Layout.GSM_RR] ?: 0L),
-            eventsParsed = eventsParsed
+            eventsParsed = eventsParsed,
+            lteRrcPdus = rrcParser.pdusSeen,
+            lteRrcDlDcchPdus = rrcParser.dlDcchSeen,
+            lteRrcSysInfoPdus = rrcParser.bcchDlSchSeen,
+            lteRrcChannels = rrcParser.channelSummary(),
+            lastNasPduAtMs = nasParser.lastPduWallClockMs,
+            recentSignalling = signallingLog.toList()
         )
         _statistics.value = stats
         logStatistics(stats)
@@ -659,8 +660,14 @@ class ShannonDiagMonitor(
         lastStatsLogMs = now
         Log.w(TAG, "SDM stats: bytes=${stats.bytesProcessed} frames=${stats.framesDecoded} " +
                 "rejected=${stats.framesCorrupt} lteNas=${stats.lteNasPdus} nrNas=${stats.nrNasPdus} " +
-                "gsmUmts=${stats.gsmUmtsPdus} events=${stats.eventsParsed} anomalies=${stats.anomalyCount} " +
+                "gsmUmts=${stats.gsmUmtsPdus} lteRrc=${stats.lteRrcPdus} lteRrcDlDcch=${stats.lteRrcDlDcchPdus} lteRrcSysInfo=${stats.lteRrcSysInfoPdus} " +
+                "rrcDecoded=${rrcParser.sysInfo.decoded} rrcUndecodable=${rrcParser.sysInfo.undecodable} " +
+                "rrcSchema=${rrcParser.sysInfo.available} rrcKinds(channel/direction:count)=[${stats.lteRrcChannels}] " +
+                "rrcFirst=[${rrcParser.sampleSummary()}] nrRrc=${nrRrcSampler.seen} nrRrcDlDcch=${nrRrcParser.dlDcchSeen} nrRrcSecurityMode=${nrRrcParser.securityModeCommands} " +
+                "nrRrcKinds(first two bytes:count)=[${nrRrcSampler.kinds()}] nrRrcFirst=[${nrRrcSampler.samples()}] events=${stats.eventsParsed} anomalies=${stats.anomalyCount} " +
+                "lastNasAgeS=${stats.lastNasPduAtMs?.let { (now - it) / 1000 } ?: "none"} " +
                 "types(group/command:count)=${frameTally.summary()}")
+        nrRrcSampler.shapeLines().forEachIndexed { i, line -> Log.w(TAG, "SDM nrRrc shapes ${i + 1}: $line") }
     }
 }
 
@@ -684,8 +691,12 @@ enum class ShannonDiagStatus(val displayName: String) {
 enum class ShannonAnomalyType(val displayName: String) {
     NULL_CIPHER("Null Cipher Negotiated"),
     IMSI_PAGING("IMSI Identity Request"),
+    DEVICE_IDENTITY_REQUEST("Device Identity Requested Unprotected"),
+    NULL_INTEGRITY("No Integrity Protection Negotiated"),
     SILENT_SMS("Silent SMS Received"),
     FORCED_2G("Forced 2G Redirect"),
+    LEGACY_PRIORITY("Cell Ranks 2G/3G Above 4G"),
+    NO_RESELECTION_INFO("Cell Broadcasts No Reselection Settings"),
     AUTH_ANOMALY("Authentication Anomaly")
 }
 
@@ -718,6 +729,34 @@ data class ShannonDiagStatistics(
     val lteNasPdus: Long = 0L,
     val nrNasPdus: Long = 0L,
     val gsmUmtsPdus: Long = 0L,
+    /** LTE RRC records received (all channels), and of those the downlink DL-DCCH messages looked into */
+    val lteRrcPdus: Long = 0L,
+    val lteRrcDlDcchPdus: Long = 0L,
+    /** LTE system information messages (BCCH-DL-SCH) */
+    val lteRrcSysInfoPdus: Long = 0L,
+    /** RRC records by "channel/direction:count": shows whether the assumed record layout holds */
+    val lteRrcChannels: String = "",
     /** PDUs decoded into a security-relevant event (most are not anomalies) */
-    val eventsParsed: Long = 0L
+    val eventsParsed: Long = 0L,
+    /**
+     * Wall clock time of the last NAS / layer-3 PDU, null when none arrived in this process.
+     * A long gap while frames keep arriving is normal on an idle, registered phone (the
+     * periodic update timer runs for close to an hour); none at all after the phone
+     * registered means the signalling records are not being delivered.
+     */
+    val lastNasPduAtMs: Long? = null,
+    /**
+     * The last decoded signalling messages with the rules' verdict on each, newest first.
+     * Message kinds and algorithm names only: no identity, no payload.
+     */
+    val recentSignalling: List<ShannonSignallingNote> = emptyList()
+)
+
+/** One decoded signalling message and what [ShannonAnomalyRules] made of it. */
+data class ShannonSignallingNote(
+    val timestamp: Long,
+    /** What the message was, e.g. "Identity request: IMSI, plain, LTE/4G" */
+    val message: String,
+    /** "Not an anomaly: <why>" or "<severity> anomaly (<type>): <why>" */
+    val outcome: String
 )

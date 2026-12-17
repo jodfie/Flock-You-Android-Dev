@@ -290,7 +290,8 @@ internal class MainFeatureFlows(
             placeTags = inputs.placeTags,
             relatedDetectionCounts = inputs.relatedDetectionCounts,
             quietedTrackerCount = effective.quietedTrackerCount(),
-            showQuietedTrackers = effective.showQuietedTrackers
+            showQuietedTrackers = effective.showQuietedTrackers,
+            quietedMemberIds = effective.quietedMemberIds(visibleCorrelations)
         )
     }
 
@@ -610,7 +611,8 @@ internal fun MainUiState.toGnssUiState(now: Long = System.currentTimeMillis()): 
             anomalies,
             { it.timestamp },
             { it.severity.severity }
-        ))
+        )),
+        detectorAnalyses = gnssStatus?.detectorState
     )
 }
 

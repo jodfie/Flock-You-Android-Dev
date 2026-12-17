@@ -28,6 +28,8 @@ import com.flockyou.data.repository.EphemeralDetectionRepository
 import com.flockyou.security.AppLockManager
 import com.flockyou.security.DuressAuthenticator
 import com.flockyou.ui.components.rememberReducedMotion
+import com.flockyou.ui.screens.ActiveProbeHistoryScreen
+import com.flockyou.ui.screens.ActiveProbeRunDetailScreen
 import com.flockyou.ui.screens.ActiveProbesScreen
 import com.flockyou.ui.screens.AiSettingsScreen
 import com.flockyou.ui.screens.AlertCustomizationScreen
@@ -486,6 +488,9 @@ private fun AppNavGraph(
                 onNavigateBack = { navController.popBackGuarded() }
             )
         }
+        if (OemFeatureFlags.ADSB_ENABLED) composable<Route.AdsbReceiver> {
+            com.flockyou.ui.screens.settings.AdsbSettingsScreen(onNavigateBack = { navController.popBackGuarded() })
+        }
         composable<Route.AlertCustomization> {
             AlertCustomizationScreen(
                 onNavigateBack = { navController.popBackGuarded() }
@@ -583,6 +588,23 @@ private fun AppNavGraph(
         }
         composable<Route.ActiveProbes> {
             ActiveProbesScreen(
+                onNavigateBack = { navController.popBackGuarded() },
+                onOpenHistory = { navController.navigateSingleTop(Route.ActiveProbeHistory) }
+            )
+        }
+        composable<Route.ActiveProbeHistory> {
+            ActiveProbeHistoryScreen(
+                onNavigateBack = { navController.popBackGuarded() },
+                onOpenRun = { id ->
+                    if (Route.isValidActiveProbeRunId(id)) {
+                        navController.navigateSingleTop(Route.activeProbeRunDetail(id))
+                    }
+                }
+            )
+        }
+        composable<Route.ActiveProbeRunDetail> { entry ->
+            ActiveProbeRunDetailScreen(
+                runId = entry.toRoute<Route.ActiveProbeRunDetail>().id,
                 onNavigateBack = { navController.popBackGuarded() }
             )
         }

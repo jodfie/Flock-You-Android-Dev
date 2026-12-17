@@ -53,11 +53,38 @@ object FlipperProtocol {
     const val MSG_SUBGHZ_CONFIG = 0x20        // Configure Sub-GHz listener params
     const val MSG_IR_CONFIG = 0x21            // Configure IR listener
     const val MSG_NRF24_CONFIG = 0x22         // Configure NRF24 scanner
+    // 0x23-0x25 belong to the probe envelope messages, not to the passive listeners
+    const val MSG_GPIO_LOOP_MEASURE = 0x26    // Inductive-loop frequency measurement on/off
+    const val MSG_NFCV_CONFIG = 0x27          // ISO 15693 (NFC-V) UID reporting on/off
+
+    // Correlated active-probe envelope (outer VERSION remains 1)
+    const val MSG_PROBE_REQUEST = 0x23
+    const val MSG_PROBE_CHUNK = 0x24
+    const val MSG_PROBE_CANCEL = 0x25
 
     // Scanner Status/Metadata Messages
     const val MSG_SUBGHZ_SCAN_STATUS = 0x40   // Sub-GHz scanner status/metadata
     const val MSG_SUBGHZ_DECODED = 0x41       // Decoded Sub-GHz frame: decoder name + decoder text
     const val MSG_PROBE_DONE = 0x42           // Active probe completed: payload = probe message type
+    const val MSG_PROBE_RESULT = 0x43         // Correlated probe lifecycle/result
+    const val MSG_PROBE_OBSERVATION = 0x44   // Correlated optional observation
+
+    // Passive listener results (Flipper -> phone), see FlipperPassiveModels.kt
+    // 0x43-0x44 belong to the probe envelope messages
+    const val MSG_LOOP_MEASUREMENT = 0x45     // Inductive-loop measurement window
+    const val MSG_PASSIVE_STATUS = 0x46       // Reply to every passive config (0x20-0x22, 0x26, 0x27)
+    const val MSG_SUBGHZ_ACTIVITY = 0x47      // Activity window of a Sub-GHz listener profile
+    const val MSG_NRF24_DEVICE = 0x48         // Device seen by the nRF24 sniffer
+    // There is no IR strobe message. Opticom hits arrive as MSG_IR_SCAN_RESULT with protocol name
+    // OPTICOM_PROTOCOL_NAME and the strobe rate (Hz x 10) in the command field.
+
+    /** Protocol name of an Opticom strobe hit in an IR scan result. */
+    const val OPTICOM_PROTOCOL_NAME = "OPTICOM"
+
+    /** Limits of the loop measurement window (firmware FLOCK_LOOP_WINDOW_*). */
+    const val LOOP_WINDOW_MIN_MS = 100
+    const val LOOP_WINDOW_MAX_MS = 2000
+    const val LOOP_WINDOW_DEFAULT_MS = 500
 
     const val MSG_ERROR = 0xFF
 
@@ -79,6 +106,12 @@ object FlipperProtocol {
     // Fixed record sizes of the variable-count results (the wire layout is unchanged)
     private const val SUBGHZ_RESULT_HEADER = 13   // timestamp + freq start + freq end + count
     private const val SUBGHZ_RECORD_SIZE = 29     // freq 4 + rssi 1 + mod 1 + dur 2 + bw 4 + proto 1 + name 16
+    // Identity tail of a single-record scan result (flock_protocol.h): version, flags, hash u64 LE
+    internal const val SUBGHZ_IDENTITY_TAIL_VERSION = 1
+    internal const val SUBGHZ_IDENTITY_TAIL_SIZE = 10
+    // Floor tail after the 28-byte scan status: version, frequency u32 LE, floor i8, samples, decodes, preset
+    internal const val SUBGHZ_FLOOR_TAIL_VERSION = 1
+    internal const val SUBGHZ_FLOOR_TAIL_SIZE = 9
     private const val IR_RESULT_HEADER = 5        // timestamp + count
     private const val IR_RECORD_SIZE = 31         // ts 4 + proto 1 + name 16 + addr 4 + cmd 4 + repeat 1 + signal 1
     private const val NFC_RESULT_HEADER = 5       // timestamp + count
@@ -308,14 +341,20 @@ object FlipperProtocol {
     // ========================================================================
 
     /**
-     * Configure Sub-GHz scanner for specific probe type.
-     * @param probeType 0=TPMS, 1=P25, 2=LoJack, 3=Pager, 4=PowerGrid, 5=Crane, 6=ESL, 7=Thermal
-     * @param frequencyHz Target frequency (0 for default)
-     * @param modulation 0=ASK, 1=FSK, 2=GFSK
+     * Select a Sub-GHz listener profile on the Flipper, or stop it. The Flipper answers with
+     * a [FlipperMessage.PassiveStatus].
+     * @param probeType one of [SubGhzProbeType]; [SubGhzProbeType.STOP] (0xFF) returns the
+     *   Flipper to its default hopping
+     * @param frequencyHz one frequency to listen on instead of the profile's own list (0 = the
+     *   profile's list). Outside the CC1101 bands the Flipper refuses it.
+     * @param modulation 0=ASK, 1=FSK, 2=GFSK. Carried for compatibility; the profile decides
+     *   the preset.
+     * @throws IllegalArgumentException if [probeType] is not a [SubGhzProbeType] value
      */
     fun createSubGhzConfigRequest(probeType: Int, frequencyHz: Long = 0, modulation: Int = 0): ByteArray {
+        require(SubGhzProbeType.isValid(probeType)) { "Unknown Sub-GHz probe type $probeType" }
         val payload = ByteBuffer.allocate(6).order(ByteOrder.LITTLE_ENDIAN)
-        payload.put(probeType.coerceIn(0, 15).toByte())
+        payload.put(probeType.toByte())
         payload.putInt((frequencyHz and 0xFFFFFFFFL).toInt())
         payload.put(modulation.coerceIn(0, 10).toByte())
         return createHeader(MSG_SUBGHZ_CONFIG, 6) + payload.array()
@@ -339,6 +378,28 @@ object FlipperProtocol {
         val payload = ByteBuffer.allocate(1).order(ByteOrder.LITTLE_ENDIAN)
         payload.put(if (promiscuous) 1.toByte() else 0.toByte())
         return createHeader(MSG_NRF24_CONFIG, 1) + payload.array()
+    }
+
+    /**
+     * Inductive Loop: measure the frequency on the Flipper's loop input pin (passive, input
+     * only). While enabled the Flipper sends one [FlipperMessage.LoopMeasurement] per window.
+     * @param enable false stops the measurement
+     * @param windowMs measurement window, limited to 100-2000 ms
+     */
+    fun createGpioLoopMeasureRequest(enable: Boolean, windowMs: Int = LOOP_WINDOW_DEFAULT_MS): ByteArray {
+        val payload = ByteBuffer.allocate(3).order(ByteOrder.LITTLE_ENDIAN)
+        payload.put(if (enable) 1.toByte() else 0.toByte())
+        payload.putShort(windowMs.coerceIn(LOOP_WINDOW_MIN_MS, LOOP_WINDOW_MAX_MS).toShort())
+        return createHeader(MSG_GPIO_LOOP_MEASURE, 3) + payload.array()
+    }
+
+    /**
+     * Vicinity Tracker: report ISO 15693 (NFC-V) tags with their UID. The NFC scanner polls
+     * NFC-V anyway but reports such tags without a UID unless this is enabled.
+     */
+    fun createNfcVConfigRequest(enable: Boolean): ByteArray {
+        val payload = byteArrayOf(if (enable) 1 else 0)
+        return createHeader(MSG_NFCV_CONFIG, 1) + payload
     }
 
     // ========================================================================
@@ -383,6 +444,12 @@ object FlipperProtocol {
             MSG_PROBE_DONE ->
                 if (payloadLength < 1) FlipperMessage.Error(-13, "Probe result too short")
                 else FlipperMessage.ProbeDone(buffer.get().toInt() and 0xFF)
+            MSG_PROBE_RESULT -> FlipperProbeProtocol.parseResult(buffer)
+            MSG_PROBE_OBSERVATION -> FlipperProbeProtocol.parseObservation(buffer)
+            MSG_SUBGHZ_ACTIVITY -> FlipperPassiveParsers.parseSubGhzActivity(buffer, payloadLength)
+            MSG_NRF24_DEVICE -> FlipperPassiveParsers.parseNrf24Device(buffer, payloadLength)
+            MSG_LOOP_MEASUREMENT -> FlipperPassiveParsers.parseLoopMeasurement(buffer, payloadLength)
+            MSG_PASSIVE_STATUS -> FlipperPassiveParsers.parsePassiveStatus(buffer, payloadLength)
             MSG_ERROR -> parseError(buffer)
             else -> FlipperMessage.Error(-2, "Unknown message type: $type")
         }
@@ -449,6 +516,11 @@ object FlipperProtocol {
         // Never more records than the payload holds
         val detectionCount = minOf(declaredCount, (payloadLength - SUBGHZ_RESULT_HEADER) / SUBGHZ_RECORD_SIZE)
 
+        // Signal-type tail (firmware with FLOCK_SUBGHZ_SIGNAL_TYPE_TAIL): one byte per record
+        // after the records. A payload without it comes from older firmware: type unknown.
+        val recordsEnd = SUBGHZ_RESULT_HEADER + detectionCount * SUBGHZ_RECORD_SIZE
+        val hasTypeTail = detectionCount > 0 && payloadLength >= recordsEnd + detectionCount
+
         val detections = mutableListOf<FlipperSubGhzDetection>()
         repeat(detectionCount) {
             try {
@@ -469,6 +541,32 @@ object FlipperProtocol {
             } catch (e: Exception) {
                 android.util.Log.w("FlipperProtocol", "Error parsing Sub-GHz detection $it: ${e.message}")
                 return@repeat
+            }
+        }
+
+        // Only when every record parsed: the tail is indexed by record position
+        if (hasTypeTail && detections.size == detectionCount) {
+            for (index in detections.indices) {
+                val type = SubGhzSignalType.fromWire(buffer.get(recordsEnd + index).toInt() and 0xFF)
+                detections[index] = detections[index].copy(signalType = type)
+            }
+
+            // Identity tail (firmware with FLOCK_SUBGHZ_IDENTITY_TAIL_VERSION): follows the type
+            // tail of a single-record result. Absent, shorter or another version: no identity.
+            val tailStart = recordsEnd + detectionCount
+            if (detectionCount == 1 && payloadLength >= tailStart + SUBGHZ_IDENTITY_TAIL_SIZE &&
+                (buffer.get(tailStart).toInt() and 0xFF) == SUBGHZ_IDENTITY_TAIL_VERSION
+            ) {
+                val flags = buffer.get(tailStart + 1).toInt() and 0xFF
+                val hash = buffer.getLong(tailStart + 2)
+                // The rolling flag also comes alone (no PRESENT bit, hash 0): a rolling-code
+                // frame with nothing stable to hash
+                val rolling = flags and SubGhzIdentity.FLAG_ROLLING != 0
+                if (flags and SubGhzIdentity.FLAG_PRESENT != 0 && hash != 0L) {
+                    detections[0] = detections[0].copy(identity = SubGhzIdentity(hash, flags), firmwareRollingCode = rolling)
+                } else if (rolling) {
+                    detections[0] = detections[0].copy(firmwareRollingCode = true)
+                }
             }
         }
 
@@ -514,6 +612,21 @@ object FlipperProtocol {
             val detectionCount = buffer.int.toLong() and 0xFFFFFFFFL
             val dwellTimeMs = buffer.int.toLong() and 0xFFFFFFFFL
 
+            // Floor tail (firmware with FLOCK_SUBGHZ_FLOOR_TAIL_VERSION). Absent, shorter or
+            // another version: no floor reading.
+            val floor = if (buffer.remaining() >= SUBGHZ_FLOOR_TAIL_SIZE &&
+                (buffer.get(buffer.position()).toInt() and 0xFF) == SUBGHZ_FLOOR_TAIL_VERSION
+            ) {
+                buffer.get() // version
+                val floorFrequency = buffer.int.toLong() and 0xFFFFFFFFL
+                val floorDbm = buffer.get().toInt()
+                val samples = buffer.get().toInt() and 0xFF
+                val decodes = buffer.get().toInt() and 0xFF
+                val preset = buffer.get().toInt() and 0xFF
+                SubGhzFloorReading(floorFrequency, floorDbm, samples, decodes, preset)
+                    .takeIf { samples > 0 && floorFrequency > 0 }
+            } else null
+
             FlipperMessage.SubGhzScanStatus(
                 FlipperSubGhzScanStatus(
                     timestamp = timestamp * 1000,
@@ -527,7 +640,8 @@ object FlipperProtocol {
                     currentRssi = currentRssi,
                     hopCount = hopCount,
                     detectionCount = detectionCount,
-                    dwellTimeMs = dwellTimeMs
+                    dwellTimeMs = dwellTimeMs,
+                    floor = floor
                 )
             )
         } catch (e: Exception) {
@@ -536,23 +650,39 @@ object FlipperProtocol {
     }
 
     private fun parseStatusResponse(buffer: ByteBuffer): FlipperMessage {
+        val length = buffer.remaining()
+        if (length < FlipperProbeProtocol.STATUS_PREFIX_SIZE ||
+            (length > FlipperProbeProtocol.STATUS_PREFIX_SIZE && length < FlipperProbeProtocol.STATUS_WITH_PROBE_TAIL_SIZE)
+        ) return FlipperMessage.Error(-5, "Malformed status response length: $length")
         return try {
+            val protocolVersion = buffer.u8()
+            val wifiBoardConnected = buffer.get() != 0.toByte()
+            val subGhzReady = buffer.get() != 0.toByte()
+            val bleReady = buffer.get() != 0.toByte()
+            val irReady = buffer.get() != 0.toByte()
+            val nfcReady = buffer.get() != 0.toByte()
+            val batteryPercent = buffer.u8()
+            val uptimeSeconds = buffer.u32()
+            val wifiScanCount = buffer.u16()
+            val subGhzDetectionCount = buffer.u16()
+            val bleScanCount = buffer.u16()
+            val irDetectionCount = buffer.u16()
+            val nfcDetectionCount = buffer.u16()
+            val wipsAlertCount = buffer.u16()
+            val hasTail = length >= FlipperProbeProtocol.STATUS_WITH_PROBE_TAIL_SIZE
+            val probeSchemaVersion = if (hasTail) buffer.u8() else 0
+            val implementedProbes = if (hasTail) buffer.long.toULong() else 0u
+            val externalProtocolVersion = if (hasTail) buffer.u8() else 0
+            val externalCapabilities = if (hasTail) buffer.int.toUInt() else 0u
+            val probesArmed = hasTail && buffer.get() != 0.toByte()
+            val armRemainingMs = if (hasTail) buffer.u32() else 0L
             FlipperMessage.StatusResponse(
                 FlipperStatusResponse(
-                    protocolVersion = buffer.get().toInt() and 0xFF,
-                    wifiBoardConnected = buffer.get() != 0.toByte(),
-                    subGhzReady = buffer.get() != 0.toByte(),
-                    bleReady = buffer.get() != 0.toByte(),
-                    irReady = buffer.get() != 0.toByte(),
-                    nfcReady = buffer.get() != 0.toByte(),
-                    batteryPercent = buffer.get().toInt() and 0xFF,
-                    uptimeSeconds = buffer.int.toLong() and 0xFFFFFFFFL,
-                    wifiScanCount = buffer.short.toInt() and 0xFFFF,
-                    subGhzDetectionCount = buffer.short.toInt() and 0xFFFF,
-                    bleScanCount = buffer.short.toInt() and 0xFFFF,
-                    irDetectionCount = buffer.short.toInt() and 0xFFFF,
-                    nfcDetectionCount = buffer.short.toInt() and 0xFFFF,
-                    wipsAlertCount = buffer.short.toInt() and 0xFFFF
+                    protocolVersion, wifiBoardConnected, subGhzReady, bleReady, irReady, nfcReady,
+                    batteryPercent, uptimeSeconds, wifiScanCount, subGhzDetectionCount, bleScanCount,
+                    irDetectionCount, nfcDetectionCount, wipsAlertCount, probeSchemaVersion,
+                    implementedProbes, externalProtocolVersion, externalCapabilities, probesArmed,
+                    armRemainingMs, hasTail
                 )
             )
         } catch (e: Exception) {
@@ -837,12 +967,20 @@ object FlipperProtocol {
 
     /** True for every message type of the protocol (FlockMessageType in flock_protocol.h). */
     fun isKnownMessageType(type: Int): Boolean =
-        type in MSG_HEARTBEAT..MSG_NRF24_INJECT_TX ||
-            type in MSG_SUBGHZ_CONFIG..MSG_NRF24_CONFIG ||
-            type == MSG_SUBGHZ_SCAN_STATUS ||
-            type == MSG_SUBGHZ_DECODED ||
-            type == MSG_PROBE_DONE ||
-            type == MSG_ERROR
+        type in MSG_HEARTBEAT..MSG_NRF24_INJECT_TX || type in OTHER_MESSAGE_TYPES
+
+    /**
+     * The message types above the scan and probe commands, one by one. Not ranges: the ids
+     * between them are not all this protocol's.
+     */
+    private val OTHER_MESSAGE_TYPES: Set<Int> = setOf(
+        MSG_SUBGHZ_CONFIG, MSG_IR_CONFIG, MSG_NRF24_CONFIG, MSG_GPIO_LOOP_MEASURE, MSG_NFCV_CONFIG,
+        MSG_PROBE_REQUEST, MSG_PROBE_CHUNK, MSG_PROBE_CANCEL,
+        MSG_SUBGHZ_SCAN_STATUS, MSG_SUBGHZ_DECODED, MSG_PROBE_DONE,
+        MSG_PROBE_RESULT, MSG_PROBE_OBSERVATION,
+        MSG_LOOP_MEASUREMENT, MSG_PASSIVE_STATUS, MSG_SUBGHZ_ACTIVITY, MSG_NRF24_DEVICE,
+        MSG_ERROR
+    )
 
     fun hasCompleteMessage(data: ByteArray): Boolean {
         if (data.size < HEADER_SIZE) return false

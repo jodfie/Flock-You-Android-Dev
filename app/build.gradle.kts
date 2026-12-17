@@ -38,6 +38,7 @@ val oemFeatureMapEnabled = getOemFeatureFlag("OEM_FEATURE_MAP_ENABLED")
 val oemFeatureShannonDiagEnabled = getOemFeatureFlag("OEM_FEATURE_SHANNON_DIAG_ENABLED")
 val oemFeatureWifiMonitorEnabled = getOemFeatureFlag("OEM_FEATURE_WIFI_MONITOR_ENABLED")
 val oemFeatureEsp32SnifferEnabled = getOemFeatureFlag("OEM_FEATURE_ESP32_SNIFFER_ENABLED")
+val oemFeatureAdsbEnabled = getOemFeatureFlag("OEM_FEATURE_ADSB_ENABLED")
 // Pre-unlock capture skeleton: default OFF. Do not enable before FlockYouApplication is safe
 // to create before first unlock (see app/src/oem/.../directboot/DirectBootReceiver.kt).
 val oemFeatureDirectBootScanEnabled = getOemFeatureFlag("OEM_FEATURE_DIRECT_BOOT_SCAN_ENABLED", false)
@@ -169,6 +170,10 @@ android {
         // AI Model Download URLs (Hugging Face)
         buildConfigField("String", "URL_AI_MODEL_GEMMA3_1B",
             "\"${project.findProperty("URL_AI_MODEL_GEMMA3_1B") ?: "https://huggingface.co/litert-community/Gemma3-1B-IT/resolve/main/gemma3-1b-it-int4.task"}\"")
+        buildConfigField("String", "URL_AI_MODEL_GEMMA3_1B_LITERTLM",
+            "\"${project.findProperty("URL_AI_MODEL_GEMMA3_1B_LITERTLM") ?: "https://huggingface.co/litert-community/Gemma3-1B-IT/resolve/main/gemma3-1b-it-int4.litertlm"}\"")
+        buildConfigField("String", "URL_AI_MODEL_GEMMA3N_E2B_LITERTLM",
+            "\"${project.findProperty("URL_AI_MODEL_GEMMA3N_E2B_LITERTLM") ?: "https://huggingface.co/google/gemma-3n-E2B-it-litert-lm/resolve/main/gemma-3n-E2B-it-int4.litertlm"}\"")
         buildConfigField("String", "URL_AI_MODEL_GEMMA_2B_CPU",
             "\"${project.findProperty("URL_AI_MODEL_GEMMA_2B_CPU") ?: "https://huggingface.co/t-ghosh/gemma-tflite/resolve/main/gemma-1.1-2b-it-cpu-int4.bin"}\"")
         buildConfigField("String", "URL_AI_MODEL_GEMMA_2B_GPU",
@@ -216,6 +221,7 @@ android {
             buildConfigField("boolean", "FEATURE_SHANNON_DIAG_ENABLED", "false")
             buildConfigField("boolean", "FEATURE_WIFI_MONITOR_ENABLED", "false")
             buildConfigField("boolean", "FEATURE_ESP32_SNIFFER_ENABLED", "true")
+            buildConfigField("boolean", "FEATURE_ADSB_ENABLED", "true")
 
             // Standard manifest - no special OEM configurations
             manifestPlaceholders["appLabel"] = "@string/app_name"
@@ -246,6 +252,7 @@ android {
             buildConfigField("boolean", "FEATURE_SHANNON_DIAG_ENABLED", "false")
             buildConfigField("boolean", "FEATURE_WIFI_MONITOR_ENABLED", "false")
             buildConfigField("boolean", "FEATURE_ESP32_SNIFFER_ENABLED", "true")
+            buildConfigField("boolean", "FEATURE_ADSB_ENABLED", "true")
 
             // System app label suffix for identification
             manifestPlaceholders["appLabel"] = "@string/app_name_system"
@@ -281,6 +288,7 @@ android {
             buildConfigField("boolean", "FEATURE_SHANNON_DIAG_ENABLED", "$oemFeatureShannonDiagEnabled")
             buildConfigField("boolean", "FEATURE_WIFI_MONITOR_ENABLED", "$oemFeatureWifiMonitorEnabled")
             buildConfigField("boolean", "FEATURE_ESP32_SNIFFER_ENABLED", "$oemFeatureEsp32SnifferEnabled")
+            buildConfigField("boolean", "FEATURE_ADSB_ENABLED", "$oemFeatureAdsbEnabled")
             buildConfigField("boolean", "FEATURE_DIRECT_BOOT_SCAN_ENABLED", "$oemFeatureDirectBootScanEnabled")
 
             // OEM app label suffix
@@ -339,6 +347,10 @@ android {
     }
     // Note: composeOptions.kotlinCompilerExtensionVersion is not needed with Kotlin 2.0+
     // The compose compiler is now a Kotlin compiler plugin (org.jetbrains.kotlin.plugin.compose)
+    // MigrationTestHelper reads the exact exported schemas as instrumentation assets.
+    sourceSets {
+        getByName("androidTest").assets.srcDir("$projectDir/schemas")
+    }
     packaging {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
@@ -394,6 +406,10 @@ android {
             // Release variants: oemRelease, sideloadRelease, systemRelease
         }
     }
+}
+
+ksp {
+    arg("room.schemaLocation", "$projectDir/schemas")
 }
 
 // ================================================================
@@ -518,6 +534,10 @@ dependencies {
     // 0.10.24 has fixes for DetokenizerCalculator native crash (RET_CHECK id >= 0)
     implementation("com.google.mediapipe:tasks-genai:0.10.24")
 
+    // LiteRT-LM runtime for .litertlm models, behind a Java bridge (runtime-only for :app;
+    // see litertlm-bridge/build.gradle.kts for why)
+    implementation(project(":litertlm-bridge"))
+
     // ML Kit GenAI Prompt API for Gemini Nano on-device inference (Alpha)
     // This provides access to the on-device Gemini Nano model via AICore
     // Requires Pixel 8+ or compatible device with Android 14+
@@ -534,6 +554,7 @@ dependencies {
     testImplementation("io.mockk:mockk:1.13.8")
     
     // Testing - Instrumented Tests
+    androidTestImplementation("androidx.room:room-testing:2.6.1")
     androidTestImplementation("androidx.test.ext:junit:1.1.5")
     androidTestImplementation("androidx.test.espresso:espresso-core:3.5.1")
     androidTestImplementation(platform("androidx.compose:compose-bom:2024.12.01"))

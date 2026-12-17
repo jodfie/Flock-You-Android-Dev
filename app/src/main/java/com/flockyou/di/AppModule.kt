@@ -14,14 +14,16 @@ import com.flockyou.data.repository.DetectionRepository
 import com.flockyou.data.repository.FlockYouDatabase
 import com.flockyou.data.repository.OuiDao
 import com.flockyou.data.repository.OuiRepository
+import com.flockyou.data.repository.ProbeObservationDao
+import com.flockyou.data.repository.ProbeRunDao
+import com.flockyou.data.repository.ProbeRunRepository
+import com.flockyou.data.repository.SessionProbeRunStore
+import com.flockyou.scanner.probes.execution.ProbeRunStore
 import com.flockyou.network.OrbotHelper
 import com.flockyou.network.TorAwareHttpClient
 import com.flockyou.privilege.PrivilegeMode
 import com.flockyou.privilege.PrivilegeModeDetector
 import com.flockyou.scanner.IBluetoothScanner
-import com.flockyou.scanner.ICellularScanner
-import com.flockyou.scanner.IWifiScanner
-import com.flockyou.scanner.ScannerBundle
 import com.flockyou.scanner.ScannerCapabilities
 import com.flockyou.scanner.ScannerFactory
 import com.flockyou.scanner.ScannerModeHelper
@@ -66,31 +68,8 @@ object AppModule {
 
     @Provides
     @Singleton
-    fun provideWifiScanner(scannerFactory: ScannerFactory): IWifiScanner {
-        return scannerFactory.createWifiScanner()
-    }
-
-    @Provides
-    @Singleton
     fun provideBluetoothScanner(scannerFactory: ScannerFactory): IBluetoothScanner {
         return scannerFactory.createBluetoothScanner()
-    }
-
-    @Provides
-    @Singleton
-    fun provideCellularScanner(scannerFactory: ScannerFactory): ICellularScanner {
-        return scannerFactory.createCellularScanner()
-    }
-
-    @Provides
-    @Singleton
-    fun provideScannerBundle(
-        wifiScanner: IWifiScanner,
-        bluetoothScanner: IBluetoothScanner,
-        cellularScanner: ICellularScanner,
-        scannerFactory: ScannerFactory
-    ): ScannerBundle {
-        return ScannerBundle(wifiScanner, bluetoothScanner, cellularScanner, scannerFactory)
     }
 
     @Provides
@@ -117,13 +96,54 @@ object AppModule {
 
     @Provides
     @Singleton
+    fun provideProbeRunDao(database: FlockYouDatabase): ProbeRunDao = database.probeRunDao()
+
+    @Provides
+    @Singleton
+    fun provideProbeObservationDao(database: FlockYouDatabase): ProbeObservationDao = database.probeObservationDao()
+
+    @Provides
+    @Singleton
+    fun provideSessionProbeRunStore(): SessionProbeRunStore = SessionProbeRunStore()
+
+    @Provides
+    @Singleton
+    fun provideProbeRunRepository(
+        database: FlockYouDatabase,
+        runDao: ProbeRunDao,
+        observationDao: ProbeObservationDao,
+        session: SessionProbeRunStore
+    ): ProbeRunRepository = ProbeRunRepository(runDao, observationDao, session, database)
+
+    @Provides
+    @Singleton
+    fun provideProbeRunStore(repository: ProbeRunRepository): ProbeRunStore = repository
+
+    @Provides
+    @Singleton
     fun provideDetectionRepository(
         detectionDao: DetectionDao,
         deduplicator: DetectionDeduplicator,
         droneFlightDao: com.flockyou.data.repository.DroneFlightDao,
-        cellSightingDao: com.flockyou.data.repository.CellSightingDao
+        cellSightingDao: com.flockyou.data.repository.CellSightingDao,
+        trackerSightingDao: com.flockyou.data.repository.TrackerSightingDao,
+        wifiPlaceSightingDao: com.flockyou.data.repository.WifiPlaceSightingDao
     ): DetectionRepository {
-        return DetectionRepository(detectionDao, deduplicator, droneFlightDao, cellSightingDao)
+        return DetectionRepository(
+            detectionDao, deduplicator, droneFlightDao, cellSightingDao, trackerSightingDao, wifiPlaceSightingDao
+        )
+    }
+
+    @Provides
+    @Singleton
+    fun provideTrackerSightingDao(database: FlockYouDatabase): com.flockyou.data.repository.TrackerSightingDao {
+        return database.trackerSightingDao()
+    }
+
+    @Provides
+    @Singleton
+    fun provideWifiPlaceSightingDao(database: FlockYouDatabase): com.flockyou.data.repository.WifiPlaceSightingDao {
+        return database.wifiPlaceSightingDao()
     }
 
     @Provides

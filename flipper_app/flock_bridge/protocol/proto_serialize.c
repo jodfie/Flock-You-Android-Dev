@@ -67,6 +67,7 @@ size_t flock_protocol_serialize_wifi_result(
 // Sub-GHz Serialization
 // ============================================================================
 
+// Never sent by the firmware, and without a signal-type tail: see flock_protocol.h.
 size_t flock_protocol_serialize_subghz_result(
     const FlockSubGhzScanResult* result,
     uint8_t* buffer,
@@ -138,6 +139,37 @@ size_t flock_protocol_serialize_subghz_status(
     return total_size;
 }
 
+size_t flock_protocol_serialize_subghz_status_with_floor(
+    const FlockSubGhzScanStatus* status,
+    const FlockSubGhzFloor* floor,
+    uint8_t* buffer,
+    size_t buffer_size) {
+
+    if (!floor) return flock_protocol_serialize_subghz_status(status, buffer, buffer_size);
+    if (!status || !buffer) return 0;
+
+    size_t payload_size = sizeof(FlockSubGhzScanStatus) + FLOCK_SUBGHZ_FLOOR_TAIL_SIZE;
+    size_t total_size = HEADER_SIZE + payload_size;
+
+    if (buffer_size < total_size) return 0;
+
+    write_header(buffer, FlockMsgTypeSubGhzScanStatus, (uint16_t)payload_size);
+    memcpy(buffer + HEADER_SIZE, status, sizeof(FlockSubGhzScanStatus));
+
+    uint8_t* p = buffer + HEADER_SIZE + sizeof(FlockSubGhzScanStatus);
+    *p++ = FLOCK_SUBGHZ_FLOOR_TAIL_VERSION;
+    *p++ = (uint8_t)(floor->frequency & 0xFF);
+    *p++ = (uint8_t)((floor->frequency >> 8) & 0xFF);
+    *p++ = (uint8_t)((floor->frequency >> 16) & 0xFF);
+    *p++ = (uint8_t)((floor->frequency >> 24) & 0xFF);
+    *p++ = (uint8_t)floor->floor_dbm;
+    *p++ = floor->samples;
+    *p++ = floor->decodes;
+    *p++ = floor->preset;
+
+    return total_size;
+}
+
 // ============================================================================
 // Status Serialization
 // ============================================================================
@@ -158,6 +190,22 @@ size_t flock_protocol_serialize_status(
     memcpy(buffer + HEADER_SIZE, status, payload_size);
 
     return total_size;
+}
+
+size_t flock_protocol_serialize_status_with_probe_tail(
+    const FlockStatusResponse* status,
+    const FlockProbeStatusTail* tail,
+    uint8_t* buffer,
+    size_t buffer_size) {
+    if (!tail || buffer_size < HEADER_SIZE + sizeof(FlockStatusResponse) + sizeof(FlockProbeStatusTail)) {
+        return 0;
+    }
+    size_t prefix = flock_protocol_serialize_status(status, buffer, buffer_size);
+    if (prefix != HEADER_SIZE + sizeof(FlockStatusResponse)) return 0;
+    memcpy(buffer + prefix, tail, sizeof(FlockProbeStatusTail));
+    buffer[2] = (sizeof(FlockStatusResponse) + sizeof(FlockProbeStatusTail)) & 0xff;
+    buffer[3] = (sizeof(FlockStatusResponse) + sizeof(FlockProbeStatusTail)) >> 8;
+    return prefix + sizeof(FlockProbeStatusTail);
 }
 
 // ============================================================================
@@ -363,13 +411,22 @@ size_t flock_protocol_create_error(
 size_t flock_protocol_serialize_single_subghz(
     uint32_t timestamp,
     const FlockSubGhzDetection* detection,
+    uint8_t signal_type,
+    const FlockSubGhzIdentity* identity,
     uint8_t* buffer,
     size_t buffer_size) {
 
     if (!detection || !buffer) return 0;
 
+    // Identity tail when any flag is set: an identity (flag bit 0 = present),
+    // or only the rolling-code flag of a frame with no stable part
+    bool with_identity = identity && identity->flags != 0;
+
     // Payload: timestamp(4) + freq_start(4) + freq_end(4) + count(1) + detection
-    size_t payload_size = 13 + sizeof(FlockSubGhzDetection);
+    //          + signal-type tail (1 byte per detection, see flock_protocol.h)
+    //          + identity tail (optional)
+    size_t payload_size = 13 + sizeof(FlockSubGhzDetection) + 1 +
+                          (with_identity ? FLOCK_SUBGHZ_IDENTITY_TAIL_SIZE : 0);
     size_t total_size = HEADER_SIZE + payload_size;
 
     if (buffer_size < total_size) return 0;
@@ -401,6 +458,19 @@ size_t flock_protocol_serialize_single_subghz(
 
     // Copy the single detection
     memcpy(p, detection, sizeof(FlockSubGhzDetection));
+    p += sizeof(FlockSubGhzDetection);
+
+    // Signal-type tail
+    *p++ = signal_type;
+
+    // Identity tail
+    if (with_identity) {
+        *p++ = FLOCK_SUBGHZ_IDENTITY_TAIL_VERSION;
+        *p++ = identity->flags;
+        for (uint8_t i = 0; i < 8; i++) {
+            *p++ = (uint8_t)((identity->hash >> (8 * i)) & 0xFF);
+        }
+    }
 
     return total_size;
 }
@@ -582,4 +652,100 @@ size_t flock_protocol_serialize_single_nfc(
     memcpy(p, detection, sizeof(FlockNfcDetection));
 
     return total_size;
+}
+
+// ============================================================================
+// Passive Listener Messages (0x45-0x48)
+// ============================================================================
+// Written field by field, little-endian, so the wire layout does not depend on
+// struct packing.
+
+static uint8_t* put_u16(uint8_t* p, uint16_t v) {
+    *p++ = (uint8_t)(v & 0xFF);
+    *p++ = (uint8_t)((v >> 8) & 0xFF);
+    return p;
+}
+
+static uint8_t* put_u32(uint8_t* p, uint32_t v) {
+    *p++ = (uint8_t)(v & 0xFF);
+    *p++ = (uint8_t)((v >> 8) & 0xFF);
+    *p++ = (uint8_t)((v >> 16) & 0xFF);
+    *p++ = (uint8_t)((v >> 24) & 0xFF);
+    return p;
+}
+
+#define SUBGHZ_ACTIVITY_PAYLOAD  16
+#define NRF24_DEVICE_PAYLOAD     11
+#define LOOP_MEASUREMENT_PAYLOAD 11
+#define PASSIVE_STATUS_PAYLOAD   3
+
+size_t flock_protocol_serialize_subghz_activity(
+    const FlockSubGhzActivity* activity,
+    uint8_t* buffer,
+    size_t buffer_size) {
+
+    if (!activity || !buffer || buffer_size < HEADER_SIZE + SUBGHZ_ACTIVITY_PAYLOAD) return 0;
+
+    write_header(buffer, FlockMsgTypeSubGhzActivity, SUBGHZ_ACTIVITY_PAYLOAD);
+    uint8_t* p = buffer + HEADER_SIZE;
+    *p++ = activity->probe_type;
+    p = put_u32(p, activity->frequency);
+    *p++ = (uint8_t)activity->rssi_avg;
+    *p++ = (uint8_t)activity->rssi_peak;
+    *p++ = activity->duty_pct > 100 ? 100 : activity->duty_pct;
+    p = put_u16(p, activity->burst_count);
+    p = put_u16(p, activity->burst_mean_ms);
+    p = put_u16(p, activity->burst_period_ms);
+    p = put_u16(p, activity->window_ms);
+    return (size_t)(p - buffer);
+}
+
+size_t flock_protocol_serialize_nrf24_device(
+    const FlockNrf24Device* device,
+    uint8_t* buffer,
+    size_t buffer_size) {
+
+    if (!device || !buffer || buffer_size < HEADER_SIZE + NRF24_DEVICE_PAYLOAD) return 0;
+
+    write_header(buffer, FlockMsgTypeNrf24Device, NRF24_DEVICE_PAYLOAD);
+    uint8_t* p = buffer + HEADER_SIZE;
+    memcpy(p, device->address, sizeof(device->address));
+    p += sizeof(device->address);
+    *p++ = device->address_len > 5 ? 5 : device->address_len;
+    *p++ = device->channel;
+    p = put_u16(p, device->packet_count);
+    *p++ = device->device_type;
+    *p++ = device->flags;
+    return (size_t)(p - buffer);
+}
+
+size_t flock_protocol_serialize_loop_measurement(
+    const FlockLoopMeasurement* measurement,
+    uint8_t* buffer,
+    size_t buffer_size) {
+
+    if (!measurement || !buffer || buffer_size < HEADER_SIZE + LOOP_MEASUREMENT_PAYLOAD) return 0;
+
+    write_header(buffer, FlockMsgTypeLoopMeasurement, LOOP_MEASUREMENT_PAYLOAD);
+    uint8_t* p = buffer + HEADER_SIZE;
+    p = put_u32(p, measurement->frequency_hz);
+    p = put_u32(p, measurement->edge_count);
+    p = put_u16(p, measurement->window_ms);
+    *p++ = measurement->stable ? 1 : 0;
+    return (size_t)(p - buffer);
+}
+
+size_t flock_protocol_serialize_passive_status(
+    const FlockPassiveStatus* status,
+    uint8_t* buffer,
+    size_t buffer_size) {
+
+    if (!status || !buffer || buffer_size < HEADER_SIZE + PASSIVE_STATUS_PAYLOAD) return 0;
+
+    write_header(buffer, FlockMsgTypePassiveStatus, PASSIVE_STATUS_PAYLOAD);
+    uint8_t* p = buffer + HEADER_SIZE;
+    *p++ = status->config_msg_type;
+    *p++ = status->probe_type;
+    *p++ = status->status;
+    return (size_t)(p - buffer);
 }

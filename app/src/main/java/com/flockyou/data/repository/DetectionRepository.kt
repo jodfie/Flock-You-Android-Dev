@@ -16,7 +16,11 @@ class DetectionRepository @Inject constructor(
     private val deduplicator: DetectionDeduplicator,
     /** Recorded drone flights are part of the detection history: deleted with it. */
     private val droneFlightDao: DroneFlightDao? = null,
-    private val cellSightingDao: CellSightingDao? = null
+    private val cellSightingDao: CellSightingDao? = null,
+    /** Stored tracker sightings (BLE following history) are deleted with the detections. */
+    private val trackerSightingDao: TrackerSightingDao? = null,
+    /** Places WiFi networks were heard at (following detection): deleted with the history. */
+    private val wifiPlaceSightingDao: WifiPlaceSightingDao? = null
 ) {
     companion object {
         private const val TAG = "DetectionRepository"
@@ -39,11 +43,30 @@ class DetectionRepository @Inject constructor(
     fun getDetectionsByDeviceType(deviceType: DeviceType): Flow<List<Detection>> {
         return detectionDao.getDetectionsByDeviceType(deviceType)
     }
+
+    /** Newest [limit] rows of [deviceTypes] on [protocol]; read-only, for the passive probe sheets. */
+    fun observeByProtocolAndDeviceTypes(
+        protocol: DetectionProtocol, deviceTypes: Set<DeviceType>, limit: Int
+    ): Flow<List<Detection>> =
+        detectionDao.observeByProtocolAndDeviceTypes(protocol.name, deviceTypes.map { it.name }, limit)
+
+    /** Newest [limit] rows of [methods]; read-only, for the passive probe sheets. */
+    fun observeByDetectionMethods(methods: Set<DetectionMethod>, limit: Int): Flow<List<Detection>> =
+        detectionDao.observeByDetectionMethods(methods.map { it.name }, limit)
     
     suspend fun getDetectionByMacAddress(macAddress: String): Detection? {
         return detectionDao.getDetectionByMacAddress(macAddress)
     }
     
+    /** Every stored row for one address, newest first (one network can have several findings). */
+    suspend fun getDetectionsByMacAddress(macAddress: String, limit: Int = 50): List<Detection> =
+        // The DAO query excludes one id; no row has an empty id
+        detectionDao.getDetectionsByMacAddressExcluding(macAddress, "", limit)
+
+    /** Rows of [method] with no hardware address, for network [ssid] (null: rows with no name either). */
+    suspend fun getUnaddressedDetections(method: DetectionMethod, ssid: String?, limit: Int = 20): List<Detection> =
+        detectionDao.getUnaddressedDetections(method, ssid, limit)
+
     suspend fun getDetectionBySsid(ssid: String): Detection? {
         return detectionDao.getDetectionBySsid(ssid)
     }
@@ -97,12 +120,16 @@ class DetectionRepository @Inject constructor(
         droneFlightDao?.deleteAll()
         // Cell sighting history (the user's position per serving cell) goes with the detections
         cellSightingDao?.deleteAll()
+        trackerSightingDao?.deleteAll()
+        wifiPlaceSightingDao?.deleteAll()
     }
     
     suspend fun deleteOldDetections(beforeMillis: Long) {
         detectionDao.deleteOldDetections(beforeMillis)
         droneFlightDao?.deleteOlderThan(beforeMillis)
         cellSightingDao?.deleteOlderThan(beforeMillis)
+        trackerSightingDao?.deleteOlderThan(beforeMillis)
+        wifiPlaceSightingDao?.deleteOlderThan(beforeMillis)
     }
     
     suspend fun markInactive(macAddress: String) {

@@ -30,6 +30,9 @@ class FlipperClient(private val context: Context) {
     private val _connectionType = MutableStateFlow(ConnectionType.NONE)
     val connectionType: StateFlow<ConnectionType> = _connectionType.asStateFlow()
 
+    private val _transportGeneration = MutableStateFlow(0L)
+    val transportGeneration: StateFlow<Long> = _transportGeneration.asStateFlow()
+
     private val _messages = MutableSharedFlow<FlipperMessage>(extraBufferCapacity = 64)
     val messages: SharedFlow<FlipperMessage> = _messages.asSharedFlow()
 
@@ -51,6 +54,12 @@ class FlipperClient(private val context: Context) {
         initializeClients()
     }
 
+    /** Every new attempt/switch/disconnect invalidates all wire-correlation state immediately. */
+    private fun advanceTransportGeneration() {
+        _transportGeneration.value++
+        _status.value = null // never report a previous peer as this generation's capabilities
+    }
+
     /** Whether plugging a Flipper in over USB connects to it (see [FlipperUsbClient.autoConnectOnAttach]). */
     fun setUsbAutoConnectOnAttach(enabled: Boolean) {
         usbClient?.autoConnectOnAttach = enabled
@@ -62,6 +71,7 @@ class FlipperClient(private val context: Context) {
                 scope.launch {
                     client.connectionState.collect { state ->
                         if (_connectionType.value == ConnectionType.BLUETOOTH) {
+                            advanceTransportGeneration()
                             _connectionState.value = state
                         }
                     }
@@ -95,10 +105,12 @@ class FlipperClient(private val context: Context) {
                 scope.launch {
                     client.connectionState.collect { state ->
                         if (_connectionType.value == ConnectionType.USB) {
+                            advanceTransportGeneration()
                             _connectionState.value = state
                         }
                         if (state == FlipperConnectionState.READY && _connectionType.value != ConnectionType.USB) {
                             Log.i(TAG, "USB connected, switching to USB mode")
+                            advanceTransportGeneration()
                             val previousType = _connectionType.value
                             _connectionType.value = ConnectionType.USB
                             _connectionState.value = state
@@ -149,6 +161,7 @@ class FlipperClient(private val context: Context) {
     fun connectBluetooth(deviceAddress: String) {
         Log.i(TAG, "Connecting via Bluetooth")
         releaseUsbIfActive()
+        advanceTransportGeneration()
         _connectionType.value = ConnectionType.BLUETOOTH
         scope.launch { bleClient?.connect(deviceAddress) }
     }
@@ -160,12 +173,14 @@ class FlipperClient(private val context: Context) {
     suspend fun connectBluetoothAndAwait(deviceAddress: String): Boolean {
         Log.i(TAG, "Connecting via Bluetooth (awaiting result)")
         releaseUsbIfActive()
+        advanceTransportGeneration()
         _connectionType.value = ConnectionType.BLUETOOTH
         return bleClient?.connect(deviceAddress) ?: false
     }
 
     private fun releaseUsbIfActive() {
         if (_connectionType.value == ConnectionType.USB) {
+            advanceTransportGeneration()
             _connectionType.value = ConnectionType.NONE
             usbClient?.disconnect()
         }
@@ -188,6 +203,7 @@ class FlipperClient(private val context: Context) {
             bleClient?.disconnect()
         }
         _lastError.value = null
+        advanceTransportGeneration()
         _connectionType.value = ConnectionType.USB
         usbClient?.connect(device)
     }
@@ -208,6 +224,7 @@ class FlipperClient(private val context: Context) {
         // Both transports, whatever the current type: a USB attempt started by the attach
         // receiver (or still launching the FAP) runs before the type becomes USB, and it
         // must not complete after the user disconnected.
+        advanceTransportGeneration()
         _connectionType.value = ConnectionType.NONE
         bleClient?.disconnect()
         usbClient?.disconnect()
@@ -441,23 +458,36 @@ class FlipperClient(private val context: Context) {
     // ========================================================================
 
     /**
-     * Configure Sub-GHz scanner for specific probe type.
-     * @param probeType 0=TPMS, 1=P25, 2=LoJack, 3=Pager, 4=PowerGrid, 5=Crane, 6=ESL, 7=Thermal
-     * @param frequencyHz Target frequency (0 for default)
-     * @param modulation 0=ASK, 1=FSK, 2=GFSK
+     * Select a Sub-GHz listener profile, or stop it with [SubGhzProbeType.STOP]. The Flipper
+     * answers with a [FlipperMessage.PassiveStatus]. Listening only.
+     * @param probeType one of [SubGhzProbeType]
+     * @param frequencyHz one frequency instead of the profile's own list (0 = the profile's list)
+     * @param modulation 0=ASK, 1=FSK, 2=GFSK (the profile decides the preset)
      */
     fun configureSubGhzScanner(probeType: Int, frequencyHz: Long = 0, modulation: Int = 0): Boolean {
-        val cmd = FlipperProtocol.createSubGhzConfigRequest(probeType, frequencyHz, modulation)
-        return when (_connectionType.value) {
-            ConnectionType.BLUETOOTH -> bleClient?.send(cmd) ?: false
-            ConnectionType.USB -> usbClient?.send(cmd) ?: false
-            ConnectionType.NONE -> false
-        }
+        if (!SubGhzProbeType.isValid(probeType)) return false
+        return sendRawCommand(FlipperProtocol.createSubGhzConfigRequest(probeType, frequencyHz, modulation))
     }
+
+    /** Stop the Sub-GHz listener profile: the Flipper returns to its default hopping. */
+    fun stopSubGhzListener(): Boolean = configureSubGhzScanner(SubGhzProbeType.STOP)
+
+    /**
+     * Inductive Loop: start or stop the loop frequency measurement (0x26, input only).
+     * @param windowMs measurement window, limited to 100-2000 ms
+     */
+    fun configureLoopMeasurement(
+        enable: Boolean,
+        windowMs: Int = FlipperProtocol.LOOP_WINDOW_DEFAULT_MS
+    ): Boolean = sendRawCommand(FlipperProtocol.createGpioLoopMeasureRequest(enable, windowMs))
+
+    /** Vicinity Tracker: switch ISO 15693 UID reporting on or off (0x27). */
+    fun configureNfcV(enable: Boolean): Boolean =
+        sendRawCommand(FlipperProtocol.createNfcVConfigRequest(enable))
 
     /**
      * Configure IR scanner for Opticom detection.
-     * @param detectOpticom true to detect 14/10Hz emergency strobes
+     * @param detectOpticom true to detect 14/10Hz emergency strobes, false to stop
      */
     fun configureIrScanner(detectOpticom: Boolean = true): Boolean {
         val cmd = FlipperProtocol.createIrConfigRequest(detectOpticom)
@@ -470,7 +500,7 @@ class FlipperClient(private val context: Context) {
 
     /**
      * Configure NRF24 scanner for promiscuous mode.
-     * @param promiscuous true to scan all channels for vulnerable devices
+     * @param promiscuous true to scan all channels for vulnerable devices, false to stop
      */
     fun configureNrf24Scanner(promiscuous: Boolean = true): Boolean {
         val cmd = FlipperProtocol.createNrf24ConfigRequest(promiscuous)

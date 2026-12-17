@@ -13,11 +13,14 @@ import com.flockyou.ui.components.headingSemantics
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -30,6 +33,7 @@ import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.flockyou.scanner.flipper.FlipperConnectionState
 import com.flockyou.scanner.probes.*
+import com.flockyou.scanner.probes.execution.TireKickerInputs
 import com.flockyou.ui.components.SectionHeader
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
@@ -38,15 +42,23 @@ import kotlinx.coroutines.launch
 @Composable
 fun ActiveProbesScreen(
     onNavigateBack: () -> Unit,
+    onOpenHistory: () -> Unit = {},
     viewModel: ActiveProbesViewModel = hiltViewModel()
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val flipperState by viewModel.flipperConnectionState.collectAsStateWithLifecycle()
+    val flipperStatus by viewModel.flipperStatus.collectAsStateWithLifecycle()
     val executionState by viewModel.probeExecutionState.collectAsStateWithLifecycle()
     val showAuthDialog by viewModel.showAuthorizationDialog.collectAsStateWithLifecycle()
     val pendingProbe by viewModel.pendingProbeConfirmation.collectAsStateWithLifecycle()
+    // The passive probe whose sheet is open
+    var passiveProbeId by rememberSaveable { mutableStateOf<String?>(null) }
+
+    passiveProbeId?.let { id ->
+        PassiveProbeSheet(probeId = id, onDismiss = { passiveProbeId = null })
+    }
 
     // Toast messages
     LaunchedEffect(Unit) {
@@ -59,7 +71,13 @@ fun ActiveProbesScreen(
     pendingProbe?.let { probe ->
         ProbeConfirmationDialog(
             probe = probe,
-            onConfirm = { viewModel.confirmProbeExecution() },
+            maxLfDurationMs = settings.maxLfDurationMs,
+            peerStatus = flipperStatus,
+            onConfirm = { tireInputs ->
+                // Reconfirm with the edited typed Tire inputs, then consume that pending request.
+                if (tireInputs != null) viewModel.requestProbeExecution(probe.id, tireInputs)
+                viewModel.confirmProbeExecution()
+            },
             onDismiss = { viewModel.dismissProbeConfirmation() }
         )
     }
@@ -84,6 +102,9 @@ fun ActiveProbesScreen(
                     }
                 },
                 actions = {
+                    IconButton(onClick = onOpenHistory) {
+                        Icon(Icons.Default.History, contentDescription = "Active probe run history")
+                    }
                     // Connection status indicator
                     FlipperStatusChip(state = flipperState)
                 }
@@ -115,10 +136,19 @@ fun ActiveProbesScreen(
                 )
             }
 
+            item(key = "active_100", contentType = "active_100") {
+                ActiveProbePolicyCards(
+                    settings = settings,
+                    onConsentChange = { id, granted -> scope.launch { viewModel.setProbeConsent(id, granted) } },
+                    onSelectAll = { ids -> scope.launch { viewModel.setConsentedProbes(ids) } },
+                    onSaveGeofence = { fence -> scope.launch { viewModel.setAuthorizationGeofence(fence) } }
+                )
+            }
+
             // Execution State Indicator
             if (executionState !is ProbeExecutionState.Idle) {
                 item(key = "active_110", contentType = "active_110") {
-                    ExecutionStateCard(state = executionState)
+                    ExecutionStateCard(state = executionState, onCancel = { viewModel.cancelProbeExecution() })
                 }
             }
 
@@ -129,68 +159,26 @@ fun ActiveProbesScreen(
                 }
             }
 
-            // Category Sections (only show if master toggle is on)
+            // Categories are always listed: passive listeners need only their category's
+            // toggle. Rows that transmit stay disabled until the master toggle is on.
+            items(ProbeCategory.entries, key = { "category_${it.name}" }, contentType = { "category" }) { category ->
+                CategorySection(
+                    category = category,
+                    enabled = settings.isCategoryEnabled(category),
+                    transmitEnabled = settings.activeProbesEnabled,
+                    onToggle = { scope.launch { viewModel.setCategoryEnabled(category, it) } },
+                    probes = ProbeCatalog.BY_CATEGORY[category] ?: emptyList(),
+                    onProbeClick = {
+                        if (it.type == ProbeType.PASSIVE) passiveProbeId = it.id
+                        else viewModel.requestProbeExecution(it.id)
+                    },
+                    availabilityFor = {
+                        probeRowAvailability(it, flipperState == FlipperConnectionState.READY, flipperStatus)
+                    }
+                )
+            }
+
             if (settings.activeProbesEnabled) {
-                // Public Safety & Fleet
-                item(key = "active_125", contentType = "active_125") {
-                    Spacer(modifier = Modifier.height(16.dp))
-                    CategorySection(
-                        category = ProbeCategory.PUBLIC_SAFETY,
-                        enabled = settings.publicSafetyProbesEnabled,
-                        onToggle = { scope.launch { viewModel.setCategoryEnabled(ProbeCategory.PUBLIC_SAFETY, it) } },
-                        probes = ProbeCatalog.BY_CATEGORY[ProbeCategory.PUBLIC_SAFETY] ?: emptyList(),
-                        onProbeClick = { viewModel.requestProbeExecution(it.id) }
-                    )
-                }
-
-                // Infrastructure
-                item(key = "active_137", contentType = "active_137") {
-                    Spacer(modifier = Modifier.height(8.dp))
-                    CategorySection(
-                        category = ProbeCategory.INFRASTRUCTURE,
-                        enabled = settings.infrastructureProbesEnabled,
-                        onToggle = { scope.launch { viewModel.setCategoryEnabled(ProbeCategory.INFRASTRUCTURE, it) } },
-                        probes = ProbeCatalog.BY_CATEGORY[ProbeCategory.INFRASTRUCTURE] ?: emptyList(),
-                        onProbeClick = { viewModel.requestProbeExecution(it.id) }
-                    )
-                }
-
-                // Industrial
-                item(key = "active_149", contentType = "active_149") {
-                    Spacer(modifier = Modifier.height(8.dp))
-                    CategorySection(
-                        category = ProbeCategory.INDUSTRIAL,
-                        enabled = settings.industrialProbesEnabled,
-                        onToggle = { scope.launch { viewModel.setCategoryEnabled(ProbeCategory.INDUSTRIAL, it) } },
-                        probes = ProbeCatalog.BY_CATEGORY[ProbeCategory.INDUSTRIAL] ?: emptyList(),
-                        onProbeClick = { viewModel.requestProbeExecution(it.id) }
-                    )
-                }
-
-                // Physical Access
-                item(key = "active_161", contentType = "active_161") {
-                    Spacer(modifier = Modifier.height(8.dp))
-                    CategorySection(
-                        category = ProbeCategory.PHYSICAL_ACCESS,
-                        enabled = settings.physicalAccessProbesEnabled,
-                        onToggle = { scope.launch { viewModel.setCategoryEnabled(ProbeCategory.PHYSICAL_ACCESS, it) } },
-                        probes = ProbeCatalog.BY_CATEGORY[ProbeCategory.PHYSICAL_ACCESS] ?: emptyList(),
-                        onProbeClick = { viewModel.requestProbeExecution(it.id) }
-                    )
-                }
-
-                // Digital
-                item(key = "active_173", contentType = "active_173") {
-                    Spacer(modifier = Modifier.height(8.dp))
-                    CategorySection(
-                        category = ProbeCategory.DIGITAL,
-                        enabled = settings.digitalProbesEnabled,
-                        onToggle = { scope.launch { viewModel.setCategoryEnabled(ProbeCategory.DIGITAL, it) } },
-                        probes = ProbeCatalog.BY_CATEGORY[ProbeCategory.DIGITAL] ?: emptyList(),
-                        onProbeClick = { viewModel.requestProbeExecution(it.id) }
-                    )
-                }
-
                 // Safety Limits
                 item(key = "active_185", contentType = "active_185") {
                     Spacer(modifier = Modifier.height(16.dp))
@@ -416,16 +404,23 @@ private fun FlipperConnectionWarning(state: FlipperConnectionState) {
 }
 
 @Composable
-private fun ExecutionStateCard(state: ProbeExecutionState) {
+private fun ExecutionStateCard(state: ProbeExecutionState, onCancel: () -> Unit) {
     val (icon, text, color) = when (state) {
         is ProbeExecutionState.Executing -> Triple(
             Icons.Default.Sync,
-            "Executing: ${state.probeName}...",
+            "Executing: ${state.probeName} (completion does not prove an observed effect)",
+            MaterialTheme.colorScheme.tertiary
+        )
+        is ProbeExecutionState.Cancelling -> Triple(
+            Icons.Default.Sync,
+            "Cancelling: ${state.probeName}",
             MaterialTheme.colorScheme.tertiary
         )
         is ProbeExecutionState.Success -> Triple(
             Icons.Default.CheckCircle,
-            "Success: ${state.probeName}",
+            "Completed: ${state.probeName}; ${state.observationCount} observation(s)" +
+                (if (state.observationsDropped) "; some dropped" else "") +
+                ". No physical effect is implied.",
             MaterialTheme.colorScheme.primary
         )
         is ProbeExecutionState.Error -> Triple(
@@ -461,8 +456,12 @@ private fun ExecutionStateCard(state: ProbeExecutionState) {
             Text(
                 text = text,
                 style = MaterialTheme.typography.bodyMedium,
-                color = color
+                color = color,
+                modifier = Modifier.weight(1f)
             )
+            if (state is ProbeExecutionState.Executing && state.cancellable) {
+                TextButton(onClick = onCancel) { Text("Cancel") }
+            }
         }
     }
 }
@@ -471,9 +470,11 @@ private fun ExecutionStateCard(state: ProbeExecutionState) {
 private fun CategorySection(
     category: ProbeCategory,
     enabled: Boolean,
+    transmitEnabled: Boolean,
     onToggle: (Boolean) -> Unit,
     probes: List<ProbeDefinition>,
-    onProbeClick: (ProbeDefinition) -> Unit
+    onProbeClick: (ProbeDefinition) -> Unit,
+    availabilityFor: (ProbeDefinition) -> ProbeUiAvailability
 ) {
     var expanded by remember { mutableStateOf(true) }
     val categoryColor = Color(category.colorHex)
@@ -538,6 +539,8 @@ private fun CategorySection(
                         ProbeRow(
                             probe = probe,
                             categoryEnabled = enabled,
+                            transmitEnabled = transmitEnabled,
+                            availability = availabilityFor(probe),
                             onClick = { onProbeClick(probe) }
                         )
                     }
@@ -551,9 +554,14 @@ private fun CategorySection(
 private fun ProbeRow(
     probe: ProbeDefinition,
     categoryEnabled: Boolean,
+    transmitEnabled: Boolean,
+    availability: ProbeUiAvailability,
     onClick: () -> Unit
 ) {
     val isActive = probe.type != ProbeType.PASSIVE
+    // A passive row opens its listener sheet and needs only its category; a transmitting
+    // row also needs the master toggle and an available probe
+    val rowEnabled = probeRowEnabled(probe, categoryEnabled, transmitEnabled, availability)
     val typeColor = when (probe.type) {
         ProbeType.PASSIVE -> MaterialTheme.colorScheme.primary
         ProbeType.ACTIVE -> MaterialTheme.colorScheme.error
@@ -563,7 +571,11 @@ private fun ProbeRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .accessibleClickable(onClickLabel = "run probe", enabled = categoryEnabled && isActive, onClick = onClick)
+            .accessibleClickable(
+                onClickLabel = if (isActive) "run probe" else "open listener",
+                enabled = rowEnabled,
+                onClick = onClick
+            )
             .heightIn(min = 48.dp).padding(vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -588,16 +600,24 @@ private fun ProbeRow(
                 text = probe.name,
                 style = MaterialTheme.typography.bodyMedium,
                 fontWeight = FontWeight.Medium,
-                color = if (categoryEnabled) MaterialTheme.colorScheme.onSurface
+                color = if (rowEnabled) MaterialTheme.colorScheme.onSurface
                 else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
             )
             Text(
                 text = probe.mechanism,
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant.copy(
-                    alpha = if (categoryEnabled) 1f else 0.5f
+                    alpha = if (rowEnabled) 1f else 0.5f
                 )
             )
+            availability.reason?.let { reason ->
+                Text(
+                    text = reason,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (availability.enabled) MaterialTheme.colorScheme.onSurfaceVariant
+                    else MaterialTheme.colorScheme.error
+                )
+            }
             Row(
                 modifier = Modifier.padding(top = 4.dp),
                 verticalAlignment = Alignment.CenterVertically
@@ -621,15 +641,23 @@ private fun ProbeRow(
             }
         }
 
-        // Execute button for active probes
+        // Execute affordance remains visible (grey with a reason) for every unavailable probe.
         if (isActive && categoryEnabled) {
-            IconButton(onClick = onClick) {
+            IconButton(onClick = onClick, enabled = rowEnabled) {
                 Icon(
                     imageVector = Icons.Default.PlayArrow,
                     contentDescription = "Run ${probe.name}",
-                    tint = MaterialTheme.colorScheme.primary
+                    tint = if (rowEnabled) MaterialTheme.colorScheme.primary
+                    else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
                 )
             }
+        } else if (!isActive && rowEnabled) {
+            // The row itself is the control; the chevron only shows that it opens something
+            Icon(
+                imageVector = Icons.Default.ChevronRight,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant
+            )
         }
     }
 }
@@ -822,9 +850,23 @@ private fun ClearAuthorizationCard(
 @Composable
 private fun ProbeConfirmationDialog(
     probe: ProbeDefinition,
-    onConfirm: () -> Unit,
+    maxLfDurationMs: Int,
+    peerStatus: com.flockyou.scanner.flipper.FlipperStatusResponse?,
+    onConfirm: (TireKickerInputs?) -> Unit,
     onDismiss: () -> Unit
 ) {
+    var tireState by remember(probe.id, maxLfDurationMs) {
+        mutableStateOf(
+            TireKickerInputUiState(
+                durationMs = minOf(TireKickerInputs.DEFAULT_DURATION_MS, maxLfDurationMs)
+            )
+        )
+    }
+    val tireInputs = if (probe.id == ProbeCatalog.TIRE_KICKER.id) {
+        tireState.toInputs(maxLfDurationMs).getOrNull()
+    } else {
+        null
+    }
     AlertDialog(
         onDismissRequest = onDismiss,
         icon = {
@@ -836,7 +878,7 @@ private fun ProbeConfirmationDialog(
         },
         title = { Text("Send ${probe.name}?") },
         text = {
-            Column {
+            Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
                 Text(
                     text = "This transmits. Target: ${probe.targetSystem}.",
                     style = MaterialTheme.typography.bodyMedium
@@ -856,9 +898,23 @@ private fun ProbeConfirmationDialog(
                     text = "It is sent only if active probes are also armed on the Flipper.",
                     style = MaterialTheme.typography.bodySmall
                 )
+                if (probe.id == ProbeCatalog.TIRE_KICKER.id) {
+                    Spacer(modifier = Modifier.height(12.dp))
+                    TireKickerInputCard(
+                        state = tireState,
+                        maxLfDurationMs = maxLfDurationMs,
+                        peerStatus = peerStatus,
+                        onChange = { tireState = it }
+                    )
+                }
             }
         },
-        confirmButton = { TextButton(onClick = onConfirm) { Text("Send") } },
+        confirmButton = {
+            TextButton(
+                onClick = { onConfirm(tireInputs) },
+                enabled = probe.id != ProbeCatalog.TIRE_KICKER.id || tireInputs != null
+            ) { Text("Send") }
+        },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } }
     )
 }

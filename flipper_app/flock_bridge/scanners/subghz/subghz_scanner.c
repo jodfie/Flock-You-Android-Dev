@@ -16,6 +16,7 @@ static int32_t subghz_scanner_worker(void* context) {
     FURI_LOG_I(TAG, "Sub-GHz worker started at %lu Hz", scanner->current_frequency);
 
     uint32_t last_rssi_check = 0;
+    uint32_t last_activity_sample = 0;
     while (!scanner->should_stop) {
         // Decode pulses queued by the capture ISR. Decoding, logging and all
         // detection callbacks run here in thread context, never in the ISR.
@@ -26,6 +27,27 @@ static int32_t subghz_scanner_worker(void* context) {
         if (now - last_rssi_check >= 50) {
             last_rssi_check = now;
             subghz_decoder_check_jamming(scanner);
+        }
+
+        // Activity profile: feed the RSSI to the detector. The reading and
+        // the hand-over are one step under the mutex a retune takes (and
+        // under which the sink is attached and detached), so a reading taken
+        // on one frequency can never be counted in the window of the next:
+        // the scheduler closes the window, retunes, then opens the next one.
+        // (Lock order: scanner mutex, then the detector's own. The scheduler
+        // never holds the detector's lock while it calls into the scanner.)
+        if (scanner->activity &&
+            (now - last_activity_sample) >= furi_ms_to_ticks(SUBGHZ_ACTIVITY_SAMPLE_MS)) {
+            last_activity_sample = now;
+            furi_mutex_acquire(scanner->mutex, FuriWaitForever);
+            SubGhzActivity* activity = scanner->activity;
+            if (activity) {
+                // Time of the reading, not of the loop start: the mutex may
+                // have been held for a retune in between
+                subghz_activity_sample(
+                    activity, subghz_scanner_get_rssi(scanner), furi_get_tick());
+            }
+            furi_mutex_release(scanner->mutex);
         }
     }
 
@@ -64,6 +86,32 @@ FuriHalSubGhzPreset subghz_get_furi_preset(SubGhzPresetType preset) {
     }
 }
 
+// Load the scanner's preset into the (idle) radio: the profile's custom
+// register table when there is one, else the stock preset.
+static void subghz_scanner_load_preset(SubGhzScanner* scanner) {
+    if (scanner->custom_preset_data) {
+        // The SDK takes a non-const pointer but only reads the table
+        subghz_devices_load_preset(
+            scanner->device, FuriHalSubGhzPresetCustom, (uint8_t*)scanner->custom_preset_data);
+    } else {
+        subghz_devices_load_preset(
+            scanner->device, subghz_get_furi_preset(scanner->current_preset), NULL);
+    }
+}
+
+// Free the environment and the registry it used (in that order).
+static void subghz_scanner_free_environment(SubGhzScanner* scanner) {
+    if (scanner->environment) {
+        subghz_environment_free(scanner->environment);
+        scanner->environment = NULL;
+    }
+    if (scanner->registry) {
+        flock_subghz_registry_release(scanner->registry);
+        scanner->registry = NULL;
+    }
+    scanner->protocol_registry_loaded = false;
+}
+
 static const char* subghz_preset_name(SubGhzPresetType preset) {
     switch (preset) {
     case SubGhzPresetOok650:
@@ -90,6 +138,10 @@ SubGhzScanner* subghz_scanner_alloc(void) {
     memset(scanner, 0, sizeof(SubGhzScanner));
 
     scanner->mutex = furi_mutex_alloc(FuriMutexTypeNormal);
+    if (!scanner->mutex) {
+        free(scanner);
+        return NULL;
+    }
 
     // Default config
     scanner->config.rssi_threshold = -90;
@@ -100,6 +152,7 @@ SubGhzScanner* subghz_scanner_alloc(void) {
     // Default preset settings
     scanner->current_preset = SubGhzPresetOok650;
     scanner->multi_preset_mode = true;  // Enable multi-preset by default
+    scanner->decoder_filter = SubGhzProtocolFlag_Decodable;
 
     // Initialize status flags
     scanner->protocol_registry_loaded = false;
@@ -145,9 +198,7 @@ void subghz_scanner_free(SubGhzScanner* scanner) {
     if (scanner->setting) {
         subghz_setting_free(scanner->setting);
     }
-    if (scanner->environment) {
-        subghz_environment_free(scanner->environment);
-    }
+    subghz_scanner_free_environment(scanner);
     if (scanner->mutex) {
         furi_mutex_free(scanner->mutex);
     }
@@ -199,11 +250,14 @@ bool subghz_scanner_start(SubGhzScanner* scanner, uint32_t frequency) {
             return false;
         }
 
-        // Set protocol registry using built-in protocols
-        subghz_environment_set_protocol_registry(
-            scanner->environment, &subghz_protocol_registry);
+        // The environment takes one registry: the SDK's built-in protocols,
+        // merged with the extra decoders when there are any
+        // (protocols/flock_subghz_protocols.h).
+        scanner->registry = flock_subghz_registry_acquire();
+        subghz_environment_set_protocol_registry(scanner->environment, scanner->registry);
         scanner->protocol_registry_loaded = true;
-        FURI_LOG_I(TAG, "Protocol registry set (built-in)");
+        FURI_LOG_I(TAG, "Protocol registry set (%u protocols, %u extra)",
+            (unsigned)scanner->registry->size, (unsigned)flock_subghz_protocols_count());
     }
 
     if (!scanner->receiver) {
@@ -211,14 +265,12 @@ bool subghz_scanner_start(SubGhzScanner* scanner, uint32_t frequency) {
         scanner->receiver = subghz_receiver_alloc_init(scanner->environment);
         if (!scanner->receiver) {
             FURI_LOG_E(TAG, "Failed to allocate SubGHz receiver - OOM");
-            subghz_environment_free(scanner->environment);
-            scanner->environment = NULL;
-            scanner->protocol_registry_loaded = false;
+            subghz_scanner_free_environment(scanner);
             furi_mutex_release(scanner->mutex);
             return false;
         }
 
-        subghz_receiver_set_filter(scanner->receiver, SubGhzProtocolFlag_Decodable);
+        subghz_receiver_set_filter(scanner->receiver, scanner->decoder_filter);
         subghz_receiver_set_rx_callback(
             scanner->receiver, subghz_decoder_receiver_callback, scanner);
         FURI_LOG_I(TAG, "SubGHz receiver initialized with callback");
@@ -253,9 +305,9 @@ bool subghz_scanner_start(SubGhzScanner* scanner, uint32_t frequency) {
     subghz_devices_idle(scanner->device);
 
     // Load preset - use current preset type for modulation diversity
-    FuriHalSubGhzPreset furi_preset = subghz_get_furi_preset(scanner->current_preset);
-    subghz_devices_load_preset(scanner->device, furi_preset, NULL);
-    FURI_LOG_D(TAG, "Loaded preset: %s", subghz_preset_name(scanner->current_preset));
+    subghz_scanner_load_preset(scanner);
+    FURI_LOG_D(TAG, "Loaded preset: %s%s", subghz_preset_name(scanner->current_preset),
+        scanner->custom_preset_data ? " (custom registers)" : "");
 
     // Set frequency
     subghz_devices_set_frequency(scanner->device, frequency);
@@ -270,6 +322,12 @@ bool subghz_scanner_start(SubGhzScanner* scanner, uint32_t frequency) {
             SUBGHZ_PULSE_STREAM_ENTRIES * sizeof(uint32_t), sizeof(uint32_t));
     }
     scanner->pulse_overrun = false;
+    if (!scanner->pulse_stream) {
+        FURI_LOG_E(TAG, "Failed to allocate SubGHz pulse stream");
+        furi_mutex_release(scanner->mutex);
+        subghz_scanner_stop(scanner);
+        return false;
+    }
 
     scanner->running = true;
     scanner->should_stop = false;
@@ -282,6 +340,12 @@ bool subghz_scanner_start(SubGhzScanner* scanner, uint32_t frequency) {
     // Start worker thread (runs the decoder and the whole callback chain)
     scanner->worker_thread = furi_thread_alloc_ex(
         "SubGhzScanWorker", SUBGHZ_WORKER_STACK_SIZE, subghz_scanner_worker, scanner);
+    if (!scanner->worker_thread) {
+        FURI_LOG_E(TAG, "Failed to allocate SubGHz decoder worker");
+        furi_mutex_release(scanner->mutex);
+        subghz_scanner_stop(scanner);
+        return false;
+    }
     furi_thread_start(scanner->worker_thread);
 
     furi_mutex_release(scanner->mutex);
@@ -295,7 +359,8 @@ bool subghz_scanner_start(SubGhzScanner* scanner, uint32_t frequency) {
 // ============================================================================
 
 void subghz_scanner_stop(SubGhzScanner* scanner) {
-    if (!scanner || !scanner->running) return;
+    if (!scanner || (!scanner->running && !scanner->worker_thread &&
+                     !scanner->device_begun && !scanner->pulse_stream)) return;
 
     FURI_LOG_I(TAG, "Stopping Sub-GHz scanner");
 
@@ -344,7 +409,7 @@ void subghz_scanner_stop(SubGhzScanner* scanner) {
 // Public API - Frequency Control
 // ============================================================================
 
-bool subghz_scanner_set_frequency(SubGhzScanner* scanner, uint32_t frequency) {
+static bool subghz_scanner_set_frequency_impl(SubGhzScanner* scanner, uint32_t frequency, bool force) {
     if (!scanner || !scanner->device) return false;
 
     // Log if scanner is not running - indicates a problem
@@ -360,7 +425,7 @@ bool subghz_scanner_set_frequency(SubGhzScanner* scanner, uint32_t frequency) {
     }
 
     // Check if we should delay the frequency change to protect active decoding
-    if (subghz_decoder_is_active(scanner)) {
+    if (!force && subghz_decoder_is_active(scanner)) {
         FURI_LOG_D(TAG, "Decode in progress - deferring frequency change from %lu to %lu Hz",
             scanner->current_frequency, frequency);
         // Not retuned: report that, so the caller does not count a hop that
@@ -395,6 +460,60 @@ bool subghz_scanner_set_frequency(SubGhzScanner* scanner, uint32_t frequency) {
     furi_mutex_release(scanner->mutex);
 
     return true;
+}
+
+bool subghz_scanner_set_frequency(SubGhzScanner* scanner, uint32_t frequency) {
+    return subghz_scanner_set_frequency_impl(scanner, frequency, false);
+}
+
+bool subghz_scanner_retune(SubGhzScanner* scanner, uint32_t frequency) {
+    return subghz_scanner_set_frequency_impl(scanner, frequency, true);
+}
+
+bool subghz_scanner_frequency_allowed(SubGhzScanner* scanner, uint32_t frequency) {
+    if (!scanner || !scanner->device) return false;
+    return subghz_devices_is_frequency_valid(scanner->device, frequency);
+}
+
+void subghz_scanner_set_activity(SubGhzScanner* scanner, struct SubGhzActivity* activity) {
+    if (!scanner) return;
+    furi_mutex_acquire(scanner->mutex, FuriWaitForever);
+    scanner->activity = activity;
+    // Whatever was measured for jamming does not apply to the other mode
+    subghz_decoder_reset_signal_state(scanner);
+    furi_mutex_release(scanner->mutex);
+}
+
+void subghz_scanner_set_listener(
+    SubGhzScanner* scanner,
+    bool active,
+    uint16_t decoder_filter,
+    bool forward_all_text) {
+    if (!scanner) return;
+
+    SubGhzProtocolFlag filter = (active && decoder_filter != 0) ?
+        (SubGhzProtocolFlag)decoder_filter : SubGhzProtocolFlag_Decodable;
+
+    furi_mutex_acquire(scanner->mutex, FuriWaitForever);
+    scanner->listener_active = active;
+    scanner->forward_all_text = active && forward_all_text;
+    if (scanner->decoder_filter != filter) {
+        scanner->decoder_filter = filter;
+        if (scanner->receiver) {
+            // One word, read by the worker for every pulse: the decoders that
+            // are no longer fed keep a half-parsed frame, so they are reset
+            // (by the worker, which owns decoding).
+            subghz_receiver_set_filter(scanner->receiver, filter);
+            scanner->reset_requested = true;
+        }
+        FURI_LOG_I(TAG, "Decoder filter: 0x%04X", (unsigned)filter);
+    }
+    // Sightings counted for one listener say nothing about the next, and
+    // nothing counted while a listener ran is a replay (see
+    // subghz_decoder_receiver_callback)
+    memset(scanner->signal_history, 0, sizeof(scanner->signal_history));
+    scanner->history_head = 0;
+    furi_mutex_release(scanner->mutex);
 }
 
 uint32_t subghz_scanner_get_frequency(SubGhzScanner* scanner) {
@@ -452,25 +571,39 @@ void subghz_scanner_reset_decoder(SubGhzScanner* scanner) {
 // ============================================================================
 
 bool subghz_scanner_set_preset(SubGhzScanner* scanner, SubGhzPresetType preset) {
+    return subghz_scanner_set_preset_ex(scanner, preset, NULL, false);
+}
+
+bool subghz_scanner_set_preset_ex(
+    SubGhzScanner* scanner,
+    SubGhzPresetType preset,
+    const uint8_t* preset_data,
+    bool force) {
     if (!scanner || preset >= SubGhzPresetTypeCount) return false;
 
     // Don't switch if decode is in progress
-    if (scanner->running && subghz_decoder_is_active(scanner)) {
+    if (!force && scanner->running && subghz_decoder_is_active(scanner)) {
         FURI_LOG_D(TAG, "Decode in progress - deferring preset change");
         return false;
     }
 
     furi_mutex_acquire(scanner->mutex, FuriWaitForever);
 
+    if (scanner->current_preset == preset && scanner->custom_preset_data == preset_data) {
+        // Nothing to load: do not interrupt reception
+        furi_mutex_release(scanner->mutex);
+        return true;
+    }
+
     scanner->current_preset = preset;
+    scanner->custom_preset_data = preset_data;
 
     if (scanner->running && scanner->device) {
         // Hot-switch the preset while running
         subghz_devices_stop_async_rx(scanner->device);
         subghz_devices_idle(scanner->device);
 
-        FuriHalSubGhzPreset furi_preset = subghz_get_furi_preset(preset);
-        subghz_devices_load_preset(scanner->device, furi_preset, NULL);
+        subghz_scanner_load_preset(scanner);
 
         // RSSI and pulses of the old preset say nothing about the new one
         subghz_decoder_reset_signal_state(scanner);
@@ -499,6 +632,88 @@ void subghz_scanner_cycle_preset(SubGhzScanner* scanner) {
     subghz_scanner_set_preset(scanner, next);
 }
 
+static bool ascii_name_contains(const char* name, const char* token) {
+    if (!name || !token) return false;
+    size_t token_len = strlen(token);
+    for (const char* p = name; *p; p++) {
+        size_t i = 0;
+        while (i < token_len && p[i]) {
+            char a = p[i];
+            char b = token[i];
+            if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
+            if (b >= 'A' && b <= 'Z') b = (char)(b - 'A' + 'a');
+            if (a != b) break;
+            i++;
+        }
+        if (i == token_len) return true;
+    }
+    return false;
+}
+
+SubGhzTpmsCoverage subghz_scanner_get_tpms_coverage(
+    SubGhzScanner* scanner, uint32_t frequency_hz, uint16_t* preset_mask) {
+    if (preset_mask) *preset_mask = 0;
+    if (!scanner || !scanner->environment) return SubGhzTpmsCoverageUnknown;
+    const SubGhzProtocolRegistry* registry =
+        subghz_environment_get_protocol_registry(scanner->environment);
+    if (!registry || !registry->items) return SubGhzTpmsCoverageUnknown;
+
+    const uint32_t frequency_flag = frequency_hz == 315000000 ? SubGhzProtocolFlag_315 :
+        (frequency_hz == 433920000 ? SubGhzProtocolFlag_433 : 0);
+    bool found_name = false;
+    bool inconclusive = false;
+    bool available = false;
+    uint16_t compatible = 0;
+
+    for (size_t i = 0; i < registry->size; i++) {
+        const SubGhzProtocol* protocol = registry->items[i];
+        if (!protocol) {
+            inconclusive = true;
+            continue;
+        }
+        const char* name = protocol->name;
+        if (!ascii_name_contains(name, "tpms") && !ascii_name_contains(name, "schrader")) {
+            if (!name) inconclusive = true;
+            continue;
+        }
+        found_name = true;
+        const uint32_t flags = (uint32_t)protocol->flag;
+        if (!protocol->decoder || !(flags & SubGhzProtocolFlag_Decodable)) {
+            if (!protocol->decoder) inconclusive = true;
+            continue;
+        }
+
+        const uint32_t known_frequencies =
+            flags & (SubGhzProtocolFlag_315 | SubGhzProtocolFlag_433 | SubGhzProtocolFlag_868);
+        if (frequency_flag == 0 || (known_frequencies != 0 && !(flags & frequency_flag))) {
+            if (frequency_flag == 0) inconclusive = true;
+            continue;
+        }
+        if (known_frequencies == 0) inconclusive = true;
+
+        uint16_t protocol_presets = 0;
+        if (flags & SubGhzProtocolFlag_AM) {
+            protocol_presets |= (1U << SubGhzPresetOok650) | (1U << SubGhzPresetOok270);
+        }
+        if (flags & SubGhzProtocolFlag_FM) {
+            protocol_presets |= (1U << SubGhzPreset2FSKDev238) |
+                (1U << SubGhzPreset2FSKDev476);
+        }
+        if (protocol_presets == 0) {
+            inconclusive = true;
+            continue;
+        }
+        compatible |= protocol_presets;
+        if (known_frequencies != 0) available = true;
+    }
+
+    if (preset_mask) *preset_mask = compatible;
+    if (available) return SubGhzTpmsCoverageAvailable;
+    if (inconclusive) return SubGhzTpmsCoverageUnknown;
+    if (!found_name || registry->size == 0) return SubGhzTpmsCoverageNone;
+    return SubGhzTpmsCoverageNone;
+}
+
 void subghz_scanner_recreate_receiver(SubGhzScanner* scanner) {
     if (!scanner) return;
 
@@ -521,7 +736,7 @@ void subghz_scanner_recreate_receiver(SubGhzScanner* scanner) {
     // Create new receiver - this frees all internal decoder allocations
     scanner->receiver = subghz_receiver_alloc_init(scanner->environment);
     if (scanner->receiver) {
-        subghz_receiver_set_filter(scanner->receiver, SubGhzProtocolFlag_Decodable);
+        subghz_receiver_set_filter(scanner->receiver, scanner->decoder_filter);
         subghz_receiver_set_rx_callback(scanner->receiver, subghz_decoder_receiver_callback, scanner);
         FURI_LOG_I(TAG, "SubGHz receiver recreated (memory freed)");
     } else {

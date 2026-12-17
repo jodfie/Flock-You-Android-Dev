@@ -15,10 +15,15 @@ package com.flockyou.shannon.sdm
  * - Silent SMS (Type 0): Used by law enforcement to ping device location without
  *   user notification. Decoded structurally from LTE EMM Downlink NAS Transport
  *   (CP-DATA -> RP-DATA -> SMS-DELIVER TP-PID); see [checkForSilentSms].
- * - Forced 2G redirect: NOT detected. RRC is ASN.1 UPER (bit-packed), which this parser
- *   does not decode, and RRC records are not requested from the modem. Downgrades to 2G
- *   are still detected by CellularMonitor from the serving-cell RAT.
+ * - Forced 2G redirect and the radio-link security mode command are RRC messages, decoded
+ *   by [LteRrcParser], not here.
  * - Authentication anomalies: Malformed RAND/AUTN parameters
+ * - Messages that end or refuse a connection (attach / TAU / service / registration reject,
+ *   network-initiated detach): never an anomaly alone, used by [com.flockyou.shannon.ShannonAnomalyRules]
+ *   as the second half of "identity taken, then connection dropped".
+ *
+ * Identity requests and rejects also say whether they carried a NAS security header
+ * ([NasPduLocator.isSecurityProtected]): a plain one needs no key to send.
  *
  * NAS message IDs are from 3GPP TS 24.301 (LTE), TS 24.008 (GSM), and
  * TS 24.501 (5G NR).
@@ -28,13 +33,21 @@ class NasMessageParser {
     companion object {
         // LTE NAS EMM message IDs (3GPP TS 24.301)
         private const val LTE_ATTACH_REJECT: Byte = 0x44
+        private const val LTE_DETACH_REQUEST: Byte = 0x45
         private const val LTE_TAU_REJECT: Byte = 0x4B
+        private const val LTE_SERVICE_REJECT: Byte = 0x4E
+        /** Optional EMM cause IE in a network-initiated Detach request (TS 24.301 8.2.11.2) */
+        private const val LTE_IEI_EMM_CAUSE: Byte = 0x53
         private const val LTE_AUTH_REQUEST: Byte = 0x52
         private const val LTE_IDENTITY_REQUEST: Byte = 0x55
         private const val LTE_SECURITY_MODE_COMMAND: Byte = 0x5D
+        private const val LTE_SECURITY_MODE_COMPLETE: Byte = 0x5E
         private const val LTE_DOWNLINK_NAS_TRANSPORT: Byte = 0x62
+        private const val EPS_PROTOCOL_DISCRIMINATOR = 0x07
+        private const val SHT_PROTECTED_CIPHERED_NEW_CONTEXT = 4
 
         // GSM MM message IDs (3GPP TS 24.008)
+        private const val GSM_LOCATION_UPDATING_REJECT: Byte = 0x04
         private const val GSM_IDENTITY_REQUEST: Byte = 0x18
         private const val GSM_AUTH_REQUEST: Byte = 0x12
         private const val GSM_CIPHERING_MODE_COMMAND: Byte = 0x35
@@ -45,6 +58,11 @@ class NasMessageParser {
         private const val NR_AUTH_REQUEST: Byte = 0x56
         private const val NR_SECURITY_MODE_COMMAND: Byte = 0x5D
         private const val NR_REGISTRATION_REJECT: Byte = 0x44
+        /** Deregistration request, UE terminated (0x45 is the UE originating one) */
+        private const val NR_DEREGISTRATION_REQUEST_MT: Byte = 0x47
+        private const val NR_SERVICE_REJECT: Byte = 0x4D
+        /** Optional 5GMM cause IE in a UE-terminated Deregistration request (TS 24.501 8.2.14) */
+        private const val NR_IEI_5GMM_CAUSE: Byte = 0x58
 
         // SMS (3GPP TS 24.011 / TS 23.040)
         private const val SMS_PROTOCOL_DISCRIMINATOR = 0x09
@@ -59,12 +77,14 @@ class NasMessageParser {
         // Message types each RAT handler acts on. Used to pick the payload layout.
         private val LTE_EMM_HANDLED = setOf(
             LTE_IDENTITY_REQUEST, LTE_SECURITY_MODE_COMMAND, LTE_AUTH_REQUEST,
-            LTE_ATTACH_REJECT, LTE_TAU_REJECT, LTE_DOWNLINK_NAS_TRANSPORT
+            LTE_ATTACH_REJECT, LTE_TAU_REJECT, LTE_DOWNLINK_NAS_TRANSPORT,
+            LTE_SERVICE_REJECT, LTE_DETACH_REQUEST
         )
         private val NR_HANDLED = setOf(
-            NR_IDENTITY_REQUEST, NR_SECURITY_MODE_COMMAND, NR_AUTH_REQUEST, NR_REGISTRATION_REJECT
+            NR_IDENTITY_REQUEST, NR_SECURITY_MODE_COMMAND, NR_AUTH_REQUEST, NR_REGISTRATION_REJECT,
+            NR_SERVICE_REJECT, NR_DEREGISTRATION_REQUEST_MT
         )
-        private val GSM_MM_HANDLED = setOf(GSM_IDENTITY_REQUEST, GSM_AUTH_REQUEST)
+        private val GSM_MM_HANDLED = setOf(GSM_IDENTITY_REQUEST, GSM_AUTH_REQUEST, GSM_LOCATION_UPDATING_REJECT)
         private val GSM_RR_HANDLED = setOf(GSM_CIPHERING_MODE_COMMAND)
     }
 
@@ -72,6 +92,11 @@ class NasMessageParser {
 
     /** Signalling PDUs unwrapped from SDM records, per protocol family (diagnostics). */
     var pdusSeen: Map<NasPduLocator.Layout, Long> = emptyMap()
+        private set
+
+    /** Wall clock time of the last signalling PDU of any kind, or null when none arrived yet. */
+    @Volatile
+    var lastPduWallClockMs: Long? = null
         private set
 
     /** Forget partially reassembled messages. Call when reconnecting to the device. */
@@ -86,21 +111,50 @@ class NasMessageParser {
     fun parse(frame: SdmFrame): NasSignalingEvent? {
         val message = extractor.extract(frame) ?: return null
         pdusSeen = pdusSeen + (message.layout to (pdusSeen[message.layout] ?: 0L) + 1)
+        lastPduWallClockMs = System.currentTimeMillis()
         return parse(message)
     }
 
     /**
      * Parse one signalling message. Every message type handled here is sent by the network,
-     * so uplink messages are ignored.
+     * with one exception: the phone's LTE Security Mode Complete ([parseUplink]).
      */
     fun parse(message: SdmSignalingMessage): NasSignalingEvent? {
-        if (!message.isDownlink) return null
+        if (!message.isDownlink) return parseUplink(message)
         return when (message.layout) {
             NasPduLocator.Layout.EPS_MM -> parseLteEmm(message)
             NasPduLocator.Layout.FIVEG_MM -> parseNrNas(message)
             NasPduLocator.Layout.GSM_MM -> parseGsmMm(message)
             NasPduLocator.Layout.GSM_RR -> parseGsmRr(message)
         }
+    }
+
+    /**
+     * The phone's LTE SECURITY MODE COMPLETE. A phone sends it only after it has checked the
+     * integrity code of the network's security mode command with the key derived from its
+     * SIM (TS 24.301 5.4.3.3), so it shows that the network holds that key.
+     *
+     * Recognised without reading the body: security header type 4 ("integrity protected and
+     * ciphered with new EPS security context") is used for this message and no other
+     * (TS 24.301 9.3.1). A modem that logs the message before ciphering shows it plain, as
+     * message type 0x5E.
+     */
+    private fun parseUplink(message: SdmSignalingMessage): NasSignalingEvent? {
+        if (message.layout != NasPduLocator.Layout.EPS_MM) return null
+        val p = message.pdu
+        if (p.isEmpty() || (p[0].toInt() and 0x0F) != EPS_PROTOCOL_DISCRIMINATOR) return null
+        val complete = when ((p[0].toInt() and 0xFF) ushr 4) {
+            SHT_PROTECTED_CIPHERED_NEW_CONTEXT -> true
+            0 -> p.size >= 2 && p[1] == LTE_SECURITY_MODE_COMPLETE
+            else -> false
+        }
+        if (!complete) return null
+        return NasSignalingEvent.SecurityEstablished(
+            timestamp = message.timestamp,
+            wallClockMs = System.currentTimeMillis(),
+            authType = AuthType.LTE,
+            isDownlink = false
+        )
     }
 
     /**
@@ -113,9 +167,11 @@ class NasMessageParser {
             LTE_IDENTITY_REQUEST -> parseIdentityRequest(frame, body, AuthType.LTE)
             LTE_SECURITY_MODE_COMMAND -> parseLteSecurityModeCommand(frame, body)
             LTE_AUTH_REQUEST -> parseLteAuthRequest(frame, body)
-            LTE_ATTACH_REJECT -> parseRegistrationReject(frame, body, "ATTACH_REJECT")
+            LTE_ATTACH_REJECT -> parseRegistrationReject(frame, body, NasSignalingEvent.REJECT_ATTACH)
             LTE_TAU_REJECT -> parseRegistrationReject(frame, body, "TAU_REJECT")
             LTE_DOWNLINK_NAS_TRANSPORT -> checkForSilentSms(frame, body)
+            LTE_SERVICE_REJECT -> parseRegistrationReject(frame, body, NasSignalingEvent.REJECT_SERVICE)
+            LTE_DETACH_REQUEST -> parseLteDetachRequest(frame, body)
             else -> null
         }
     }
@@ -131,6 +187,10 @@ class NasMessageParser {
             NR_SECURITY_MODE_COMMAND -> parseNrSecurityModeCommand(frame, body)
             NR_AUTH_REQUEST -> parseNrAuthRequest(frame, body)
             NR_REGISTRATION_REJECT -> parseRegistrationReject(frame, body, "5G_REGISTRATION_REJECT")
+            NR_SERVICE_REJECT -> parseRegistrationReject(frame, body, NasSignalingEvent.REJECT_5G_SERVICE)
+            NR_DEREGISTRATION_REQUEST_MT -> parseOptionalCauseMessage(
+                frame, body, NasSignalingEvent.NETWORK_5G_DEREGISTRATION, NR_IEI_5GMM_CAUSE
+            )
             else -> null
         }
     }
@@ -144,6 +204,8 @@ class NasMessageParser {
         return when (body[0]) {
             GSM_IDENTITY_REQUEST -> parseIdentityRequest(frame, body, AuthType.GSM)
             GSM_AUTH_REQUEST -> parseGsmAuthRequest(frame, body)
+            GSM_LOCATION_UPDATING_REJECT ->
+                parseRegistrationReject(frame, body, NasSignalingEvent.REJECT_LOCATION_UPDATING)
             else -> null
         }
     }
@@ -189,7 +251,8 @@ class NasMessageParser {
             wallClockMs = System.currentTimeMillis(),
             identityType = identityType,
             authType = authType,
-            isDownlink = frame.isDownlink
+            isDownlink = frame.isDownlink,
+            securityProtected = NasPduLocator.isSecurityProtected(frame.pdu, frame.layout)
         )
     }
 
@@ -392,7 +455,41 @@ class NasMessageParser {
             wallClockMs = System.currentTimeMillis(),
             rejectType = rejectType,
             causeCode = cause,
-            isDownlink = frame.isDownlink
+            isDownlink = frame.isDownlink,
+            securityProtected = NasPduLocator.isSecurityProtected(frame.pdu, frame.layout)
+        )
+    }
+
+    /**
+     * Network-initiated LTE Detach request (TS 24.301 8.2.11.2): message type, detach type
+     * (low nibble; 1 = re-attach required, 2 = re-attach not required, 3 = IMSI detach),
+     * then an optional EMM cause. An IMSI detach only ends non-EPS service and is not reported.
+     * The message type is shared with the phone's own Detach request; only downlink ones reach
+     * this parser.
+     */
+    private fun parseLteDetachRequest(frame: SdmSignalingMessage, payload: ByteArray): NasSignalingEvent? {
+        if (payload.size < 2) return null
+        val detachType = payload[1].toInt() and 0x07
+        if (detachType != 1 && detachType != 2) return null
+        return parseOptionalCauseMessage(frame, payload, NasSignalingEvent.NETWORK_DETACH, LTE_IEI_EMM_CAUSE)
+    }
+
+    /** Message type, one octet of type bits, then an optional cause as a TV element. Cause 0 when absent. */
+    private fun parseOptionalCauseMessage(
+        frame: SdmSignalingMessage,
+        payload: ByteArray,
+        rejectType: String,
+        causeIei: Byte
+    ): NasSignalingEvent? {
+        if (payload.size < 2) return null
+        val cause = if (payload.size >= 4 && payload[2] == causeIei) payload[3].toInt() and 0xFF else 0
+        return NasSignalingEvent.RegistrationReject(
+            timestamp = frame.timestamp,
+            wallClockMs = System.currentTimeMillis(),
+            rejectType = rejectType,
+            causeCode = cause,
+            isDownlink = frame.isDownlink,
+            securityProtected = NasPduLocator.isSecurityProtected(frame.pdu, frame.layout)
         )
     }
 
@@ -522,7 +619,9 @@ sealed class NasSignalingEvent {
         override val wallClockMs: Long,
         val identityType: IdentityType,
         val authType: AuthType,
-        override val isDownlink: Boolean
+        override val isDownlink: Boolean,
+        /** Sent with a NAS security header, i.e. after authentication. Always false on GSM. */
+        val securityProtected: Boolean = false
     ) : NasSignalingEvent()
 
     /**
@@ -534,6 +633,20 @@ sealed class NasSignalingEvent {
         override val wallClockMs: Long,
         val cipherAlgorithm: CipherAlgorithm,
         val integrityAlgorithm: IntegrityAlgorithm?,
+        val authType: AuthType,
+        override val isDownlink: Boolean,
+        /** NAS, or the radio link's own (RRC) security mode command */
+        val layer: SecurityLayer = SecurityLayer.NAS
+    ) : NasSignalingEvent()
+
+    /**
+     * The phone accepted the network's security mode command (uplink Security Mode
+     * Complete): the network proved it holds the SIM's key. Never an anomaly; it is what
+     * tells an ordinary re-identification from an identity grab.
+     */
+    data class SecurityEstablished(
+        override val timestamp: Long,
+        override val wallClockMs: Long,
         val authType: AuthType,
         override val isDownlink: Boolean
     ) : NasSignalingEvent()
@@ -556,7 +669,9 @@ sealed class NasSignalingEvent {
         override val timestamp: Long,
         override val wallClockMs: Long,
         val sourceRat: String,
-        override val isDownlink: Boolean
+        override val isDownlink: Boolean,
+        /** RRC release cause that came with the redirect, e.g. "other"; null when not known */
+        val releaseCause: String? = null
     ) : NasSignalingEvent()
 
     /**
@@ -573,16 +688,52 @@ sealed class NasSignalingEvent {
     ) : NasSignalingEvent()
 
     /**
-     * Registration/Attach reject from the network.
+     * The network refused or ended the connection: attach / TAU / registration / service /
+     * location updating reject, or a network-initiated detach / deregistration.
      * Context-dependent -- may indicate IMSI catcher forcing re-registration.
+     * [causeCode] is 0 when the message carries no cause.
      */
     data class RegistrationReject(
         override val timestamp: Long,
         override val wallClockMs: Long,
         val rejectType: String,
         val causeCode: Int,
+        override val isDownlink: Boolean,
+        /** Sent with a NAS security header. A plain reject needs no key to send. */
+        val securityProtected: Boolean = false
+    ) : NasSignalingEvent()
+
+    /**
+     * The LTE cell's system information ranks 2G or 3G at or above its own frequency, so
+     * idle phones move to the old technology on their own. See [LteRrcSysInfo].
+     */
+    data class LegacyReselectionPriority(
+        override val timestamp: Long,
+        override val wallClockMs: Long,
+        override val isDownlink: Boolean,
+        /** [LteRrcSysInfo.RAT_2G] or [LteRrcSysInfo.RAT_3G] */
+        val targetRat: String,
+        /** Highest reselection priority the cell gives that technology, 0 to 7 */
+        val legacyPriority: Int,
+        /** The cell's priority for its own frequency, 0 to 7 */
+        val servingPriority: Int
+    ) : NasSignalingEvent()
+
+    /** The LTE cell's SIB1 schedules no SIB3: it broadcasts no reselection settings. */
+    data class NoReselectionInfo(
+        override val timestamp: Long,
+        override val wallClockMs: Long,
         override val isDownlink: Boolean
     ) : NasSignalingEvent()
+
+    companion object {
+        const val REJECT_ATTACH = "ATTACH_REJECT"
+        const val REJECT_SERVICE = "SERVICE_REJECT"
+        const val NETWORK_DETACH = "DETACH_REQUEST"
+        const val REJECT_5G_SERVICE = "5G_SERVICE_REJECT"
+        const val NETWORK_5G_DEREGISTRATION = "5G_DEREGISTRATION_REQUEST"
+        const val REJECT_LOCATION_UPDATING = "LOCATION_UPDATING_REJECT"
+    }
 }
 
 // ==================== Supporting Enums ====================

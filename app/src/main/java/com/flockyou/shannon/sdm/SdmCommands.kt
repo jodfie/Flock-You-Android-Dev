@@ -26,7 +26,8 @@ import java.io.ByteArrayOutputStream
  * records arrive and decode. Whether an older modem (Exynos 5300) wants the SCAT forms is
  * unknown; neither form has been seen working there.
  *
- * Only the three signalling items this app decodes are selected. Everything else is
+ * Only the signalling items this app decodes are selected: the three NAS / layer-3 ones and
+ * LTE RRC messages (2/52, which the 5400 was seen to deliver when selected). Everything else is
  * deselected, traces and ILM are stopped, and the TCP/IP dump is switched off (MTU 0/0), so
  * no user-plane traffic is ever requested from the modem.
  *
@@ -130,7 +131,7 @@ internal object SdmCommands {
     private fun control(command: Int, payload: ByteArray) =
         packet(SdmFrameParser.GROUP_CONTROL, command, payload)
 
-    /** Packets that start a session limited to NAS / layer-3 signalling, in send order. */
+    /** Packets that start a session limited to NAS / layer-3 and LTE RRC signalling, in send order. */
     fun startSequence(): List<ByteArray> = listOf(
         bareStop(),
         control(OPEN_SESSION_REQUEST, byteArrayOf(0x00)),
@@ -139,24 +140,47 @@ internal object SdmCommands {
         control(SESSION_ENABLE_REQUEST, ByteArray(0)),
         control(CHANGE_UPDATE_PERIOD_REQUEST, byteArrayOf(0x05, 0x00)),
 
+        *itemSelections().toTypedArray(),
+
+        control(TRACE_STOP_REQUEST, byteArrayOf(0x01)),
+        control(TRACE_STOP_REQUEST, byteArrayOf(0x02)),
+        control(ILM_STOP_REQUEST, ByteArray(0)),
+        control(TCPIP_DUMP_REQUEST, ByteArray(4)) // rx/tx MTU 0: dump off
+    )
+
+    /**
+     * The five item selections of [startSequence], to write again on an open session.
+     *
+     * An Exynos Modem 5400 sends what it has logged only in answer to an item selection: after
+     * the burst that follows the start sequence it sends nothing more, whatever happens on the
+     * radio, until a selection is written again. Measured on a Pixel 9 Pro XL in December 2026:
+     * a session left alone delivered no byte for minutes, across an airplane-mode cycle and a
+     * forced loss of service; with the selections repeated every 10 to 20 s each write was
+     * answered within about 0.1 s and the NAS messages of the airplane cycle arrived. Whether
+     * the modem keeps records for longer gaps is not known, so the reader repeats the
+     * selections whenever the stream has been silent for a few seconds
+     * ([com.flockyou.shannon.ShannonStreamRefresh]).
+     */
+    fun refreshSequence(): List<ByteArray> = itemSelections()
+
+    private fun itemSelections(): List<ByteArray> = listOf(
         control(
             COMMON_ITEM_SELECT_REQUEST,
             selectItems(
                 COMMON_ITEMS,
                 SdmFrameParser.COMMON_SIGNALING_INFO,
                 SdmFrameParser.COMMON_MULTI_SIGNALING_INFO,
+                SdmFrameParser.COMMON_NR_RRC_SIGNALING_INFO,
                 SdmFrameParser.COMMON_NR_NAS_SIGNALING_INFO
             )
         ),
-        control(LTE_ITEM_SELECT_REQUEST, selectItems(LTE_ITEMS, SdmFrameParser.LTE_NAS_EMM_MESSAGE)),
+        control(
+            LTE_ITEM_SELECT_REQUEST,
+            selectItems(LTE_ITEMS, SdmFrameParser.LTE_NAS_EMM_MESSAGE, SdmFrameParser.LTE_RRC_OTA_PACKET)
+        ),
         control(HSPA_ITEM_SELECT_REQUEST, selectItems(HSPA_ITEMS)),
         control(EDGE_ITEM_SELECT_REQUEST, selectItems(EDGE_ITEMS)),
-        control(CDMA_ITEM_SELECT_REQUEST, selectItems(CDMA_ITEMS)),
-
-        control(TRACE_STOP_REQUEST, byteArrayOf(0x01)),
-        control(TRACE_STOP_REQUEST, byteArrayOf(0x02)),
-        control(ILM_STOP_REQUEST, ByteArray(0)),
-        control(TCPIP_DUMP_REQUEST, ByteArray(4)) // rx/tx MTU 0: dump off
+        control(CDMA_ITEM_SELECT_REQUEST, selectItems(CDMA_ITEMS))
     )
 
     /** Packets that end the session. */

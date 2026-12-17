@@ -12,19 +12,17 @@
 
 // These callbacks are internal - forward to user-provided callbacks
 //
-// NOTE (verdicts are not forwarded yet): the scanners classify what they see,
-// but the wire structs (FlockSubGhzDetection, FlockBleDevice, FlockIrDetection)
-// have no field for it, so the user callbacks below only receive the base
-// record. Available here and currently dropped:
-//   Sub-GHz: signal_type (SubGhzSignalType: replay, jamming, ...)
+// Verdicts: the Sub-GHz signal_type (SubGhzSignalType: replay, jamming, ...)
+// is passed on to the user callback and sent as the signal-type tail of the
+// scan result (protocol/flock_protocol.h). Still dropped here, because their
+// wire structs (FlockBleDevice, FlockIrDetection) have no field for them:
 //   BLE:     device->tracker_type, device->spam_type, device->is_following
 //   IR:      signal_type (IrSignalType: repeat, brute force, replay)
-// Forwarding them needs protocol fields (protocol/flock_protocol.h) and wider
-// callback signatures in detection_scheduler.h.
 
 void scheduler_subghz_callback_impl(
     const FlockSubGhzDetection* detection,
     SubGhzSignalType signal_type,
+    const FlockSubGhzIdentity* identity,
     void* context) {
 
     DetectionScheduler* scheduler = context;
@@ -35,7 +33,8 @@ void scheduler_subghz_callback_impl(
     furi_mutex_release(scheduler->mutex);
 
     if (scheduler->config.subghz_callback) {
-        scheduler->config.subghz_callback(detection, scheduler->config.callback_context);
+        scheduler->config.subghz_callback(
+            detection, (uint8_t)signal_type, identity, scheduler->config.callback_context);
     }
 
     FURI_LOG_I(TAG, "Sub-GHz detection: %s @ %lu Hz (type: %d)",
@@ -77,24 +76,26 @@ void scheduler_ble_callback_impl(
     }
 }
 
-void scheduler_wifi_callback_impl(
+bool scheduler_wifi_callback_impl(
     const WifiNetworkExtended* network,
     void* context) {
 
     DetectionScheduler* scheduler = context;
-    if (!scheduler || !scheduler->running) return;
+    if (!scheduler || !scheduler->running) return true;  // nothing to deliver to
 
     furi_mutex_acquire(scheduler->mutex, FuriWaitForever);
     scheduler->stats.wifi_networks_found++;
     furi_mutex_release(scheduler->mutex);
 
+    bool delivered = true;
     if (scheduler->config.wifi_callback) {
-        scheduler->config.wifi_callback(&network->base, scheduler->config.callback_context);
+        delivered = scheduler->config.wifi_callback(&network->base, scheduler->config.callback_context);
     }
 
     FURI_LOG_I(TAG, "WiFi: %s (%d dBm, ch %d)",
         network->base.ssid[0] ? network->base.ssid : "<hidden>",
         network->base.rssi, network->base.channel);
+    return delivered;
 }
 
 void scheduler_wifi_deauth_callback_impl(
@@ -225,7 +226,8 @@ static void scheduler_handle_ext_subghz_signal(
     };
     strncpy(detection.protocol_name, "EXT RAW", sizeof(detection.protocol_name) - 1);
 
-    scheduler_subghz_callback_impl(&detection, SubGhzSignalUnknown, scheduler);
+    // Raw capture: nothing decoded, so no identity
+    scheduler_subghz_callback_impl(&detection, SubGhzSignalUnknown, NULL, scheduler);
 }
 
 void scheduler_external_radio_callback(
@@ -251,6 +253,7 @@ void scheduler_external_radio_callback(
         furi_mutex_acquire(scheduler->mutex, FuriWaitForever);
         scheduler->stats.ble_scans_completed++;
         furi_mutex_release(scheduler->mutex);
+        scheduler->ext_ble_burst_running = false;
         break;
 
     case ExtRadioRespWifiNetwork:

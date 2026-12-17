@@ -6,6 +6,7 @@
 
 #include "sched_internal.h"
 #include "../../helpers/external_radio.h"
+#include "../../helpers/probe_wifi_policy.h"
 #include <string.h>
 
 #define TAG "SchedThread"
@@ -107,6 +108,15 @@ static void sched_eval_sources(DetectionScheduler* scheduler, SchedSources* src)
 
 // Create the WiFi scanner once the ESP32 reports WiFi capability, and start or
 // stop it as the radio comes and goes. Called from the scheduler thread only.
+static WifiScanMode sched_wifi_mode(DetectionScheduler* scheduler) {
+    FlockBridgeApp* app = scheduler->config.callback_context;
+    if (app && flock_probe_background_wifi_active_allowed(
+            app->radio_settings.background_wifi_active_policy, flock_bridge_probes_armed(app))) {
+        return WifiScanModeActive;
+    }
+    return WifiScanModePassive;
+}
+
 static void sched_update_wifi(DetectionScheduler* scheduler, const SchedSources* src) {
     if (!scheduler->config.enable_wifi || !scheduler->external_radio) return;
 
@@ -134,7 +144,7 @@ static void sched_update_wifi(DetectionScheduler* scheduler, const SchedSources*
     bool running = wifi_scanner_is_running(scheduler->wifi);
     if (src->use_wifi && !wifi_paused && !running) {
         WifiScannerConfig wifi_config = {
-            .scan_mode = WifiScanModeActive,
+            .scan_mode = sched_wifi_mode(scheduler),
             .detect_hidden = true,
             .monitor_probes = scheduler->config.wifi_monitor_probes,
             .detect_deauths = scheduler->config.wifi_detect_deauths,
@@ -152,6 +162,8 @@ static void sched_update_wifi(DetectionScheduler* scheduler, const SchedSources*
     } else if (running && (!src->use_wifi || wifi_paused)) {
         FURI_LOG_I(TAG, "External WiFi unavailable or disabled - stopping WiFi scanner");
         wifi_scanner_stop(scheduler->wifi);
+    } else if (running) {
+        wifi_scanner_set_scan_mode(scheduler->wifi, sched_wifi_mode(scheduler));
     }
 
     furi_mutex_release(scheduler->radio_ctl_mutex);
@@ -198,7 +210,7 @@ static void sched_update_ext_subghz(DetectionScheduler* scheduler, const SchedSo
                 furi_ms_to_ticks(EXT_SUBGHZ_RX_REASSERT_MS);
 
         if (!scheduler->ext_subghz_rx_active || reassert) {
-            uint32_t freq = SUBGHZ_FREQUENCIES[scheduler->subghz_frequency_index];
+            uint32_t freq = sched_subghz_freq_at(scheduler, scheduler->subghz_frequency_index);
             if (!scheduler->ext_subghz_rx_active) {
                 FURI_LOG_I(TAG, "Starting external Sub-GHz RX at %lu Hz", freq);
             }
@@ -221,8 +233,109 @@ static void sched_update_ext_subghz(DetectionScheduler* scheduler, const SchedSo
 }
 
 // ============================================================================
+// Sub-GHz listener profile
+// ============================================================================
+
+static bool sched_profile_is_activity(const DetectionScheduler* scheduler) {
+    return scheduler->subghz_profile &&
+           scheduler->subghz_profile->mode == SubGhzProfileModeActivity &&
+           scheduler->subghz_activity;
+}
+
+// Apply a profile change requested through detection_scheduler_set/clear_
+// subghz_profile(): attach or detach the activity detector, load the preset,
+// tune to the first frequency of the new hop list and open the first activity
+// window. Scheduler thread only. Stays pending (retried next tick) only while
+// a running scanner could not be retuned.
+static void sched_apply_subghz_profile(DetectionScheduler* scheduler, uint32_t* last_frequency_hop) {
+    furi_mutex_acquire(scheduler->radio_ctl_mutex, FuriWaitForever);
+
+    if (!scheduler->subghz_profile_dirty) {
+        furi_mutex_release(scheduler->radio_ctl_mutex);
+        return;
+    }
+
+    const SubGhzProfile* profile = scheduler->subghz_profile;
+    SubGhzScanner* scanner = scheduler->subghz_internal;
+    uint32_t now = furi_get_tick();
+    bool done = true;
+
+    // A window of the previous profile is discarded, not reported
+    if (scheduler->subghz_activity) {
+        FlockSubGhzActivity discard;
+        subghz_activity_end(scheduler->subghz_activity, now, &discard);
+    }
+
+    if (scanner) {
+        bool activity = sched_profile_is_activity(scheduler);
+        subghz_scanner_set_activity(scanner, activity ? scheduler->subghz_activity : NULL);
+
+        // Which decoders are fed, replay classing off, text of remotes
+        subghz_scanner_set_listener(
+            scanner,
+            profile != NULL,
+            profile ? profile->decoder_filter : SUBGHZ_PROFILE_FILTER_ALL,
+            profile ? profile->forward_all_text : false);
+
+        // Forced: the user asked for another listener, a frame in progress
+        // on the old one is of no interest
+        subghz_scanner_set_preset_ex(
+            scanner,
+            profile ? profile->preset : SubGhzPresetOok650,
+            profile ? profile->preset_data : NULL,
+            true);
+
+        if (subghz_scanner_is_running(scanner)) {
+            // First tunable frequency of the list
+            size_t count = sched_subghz_freq_count(scheduler);
+            bool tuned = false;
+            for (size_t i = 0; i < count && !tuned; i++) {
+                size_t index = (scheduler->subghz_frequency_index + i) % count;
+                uint32_t freq = sched_subghz_freq_at(scheduler, index);
+                if (subghz_scanner_get_frequency(scanner) == freq ||
+                    subghz_scanner_retune(scanner, freq)) {
+                    scheduler->subghz_frequency_index = (uint8_t)index;
+                    tuned = true;
+                }
+            }
+            if (!tuned) {
+                done = false;
+            } else {
+                uint32_t freq = subghz_scanner_get_frequency(scanner);
+                if (activity) {
+                    // Fresh tick: the window starts after the retune
+                    subghz_activity_begin(
+                        scheduler->subghz_activity, profile->probe_type, freq,
+                        profile->activity_threshold_dbm, furi_get_tick());
+                }
+                if (scheduler->ext_subghz_rx_active && scheduler->external_radio) {
+                    sched_ext_subghz_send_freq(scheduler, freq);
+                }
+                FURI_LOG_I(TAG, "Sub-GHz profile applied: %s at %lu Hz",
+                    profile ? profile->name : "default hopping", freq);
+            }
+        }
+        // Not running (a probe holds the radio, or it failed to start): the
+        // preset is stored and loaded by the next start, the hop loop starts
+        // the scanner on the new list and opens the window. Staying pending
+        // here would keep that loop from ever running.
+    }
+
+    if (done) {
+        scheduler->subghz_profile_dirty = false;
+        *last_frequency_hop = now;
+    }
+
+    furi_mutex_release(scheduler->radio_ctl_mutex);
+}
+
+// ============================================================================
 // Scheduler Thread - Main Loop
 // ============================================================================
+
+// Longest wait for RESP_BLE_SCAN_DONE before the next external BLE burst is
+// started anyway (burst 8 s on the ESP32, plus margin).
+#define EXT_BLE_BURST_GUARD_MS 20000
 
 int32_t scheduler_thread_func(void* context) {
     DetectionScheduler* scheduler = context;
@@ -287,8 +400,9 @@ int32_t scheduler_thread_func(void* context) {
         bool started = false;
 
         // Try frequencies in order until we find one that's valid for this region
-        for (size_t i = 0; i < SUBGHZ_FREQUENCY_COUNT && !started; i++) {
-            uint32_t freq = SUBGHZ_FREQUENCIES[i];
+        size_t start_count = sched_subghz_freq_count(scheduler);
+        for (size_t i = 0; i < start_count && !started; i++) {
+            uint32_t freq = sched_subghz_freq_at(scheduler, i);
             started = subghz_scanner_start(scheduler->subghz_internal, freq);
             if (started) {
                 scheduler->subghz_active = scheduler->subghz_internal;
@@ -306,6 +420,8 @@ int32_t scheduler_thread_func(void* context) {
         FURI_LOG_W(TAG, "SubGHz start SKIPPED: enable=%d, use_internal=%d, scanner=%p",
             scheduler->config.enable_subghz, use_internal_subghz, (void*)scheduler->subghz_internal);
     }
+    // A listener profile that survived a scheduler restart is applied again
+    if (scheduler->subghz_profile) scheduler->subghz_profile_dirty = true;
     furi_mutex_release(scheduler->radio_ctl_mutex);
 
     // Start WiFi scanner / external Sub-GHz RX if available (normally the ESP32
@@ -359,13 +475,24 @@ int32_t scheduler_thread_func(void* context) {
         bool ir_paused = scheduler->ir_paused || scheduler->user_disabled_ir;
         furi_mutex_release(scheduler->mutex);
 
+        // Listener profile set or cleared since the last tick?
+        if (scheduler->subghz_profile_dirty && !subghz_paused) {
+            sched_apply_subghz_profile(scheduler, &last_frequency_hop);
+        }
+
+        // Dwell: the profile's while one is set (plain reads: the profile is
+        // static data, and a change is picked up on the next tick)
+        const SubGhzProfile* dwell_profile = scheduler->subghz_profile;
+        uint32_t hop_interval_ms = (dwell_profile && dwell_profile->dwell_ms > 0) ?
+            dwell_profile->dwell_ms : scheduler->config.subghz_hop_interval_ms;
+
         // Sub-GHz Frequency Hopping with Decode Protection
         // A hop is deferred (bounded) while the internal scanner is receiving
         // a frame or timing a strong carrier for jamming detection.
         if (scheduler->config.enable_subghz &&
             !subghz_paused &&
             scheduler->config.subghz_continuous &&
-            (now - last_frequency_hop) >= scheduler->config.subghz_hop_interval_ms) {
+            (now - last_frequency_hop) >= hop_interval_ms) {
 
             // radio_ctl_mutex: a probe may be parking the CC1101 right now.
             // Re-check the pause flag under it so we never restart RX mid-TX.
@@ -376,6 +503,18 @@ int32_t scheduler_thread_func(void* context) {
 
             bool hopped = false;
             uint32_t new_freq = 0;
+            bool activity_report = false;
+            FlockSubGhzActivity activity_record = {0};
+            // Noise floor of the visit that this hop ends (default hopping only)
+            bool have_floor = false;
+            FlockSubGhzFloor visit_floor = {0};
+
+            // Pending profile change: sched_apply_subghz_profile retunes first
+            if (scheduler->subghz_profile_dirty) subghz_paused = true;
+
+            const SubGhzProfile* profile = scheduler->subghz_profile;
+            bool activity_mode = sched_profile_is_activity(scheduler);
+            size_t freq_count = sched_subghz_freq_count(scheduler);
 
             if (!subghz_paused) {
                 bool can_hop = true;
@@ -384,10 +523,11 @@ int32_t scheduler_thread_func(void* context) {
                 // are bounded by the scanner; on top of that the scheduler
                 // never waits longer than SUBGHZ_MAX_HOP_DEFER_MS past the
                 // hop interval.
-                if (use_internal_subghz && scheduler->subghz_internal &&
+                // An activity profile measures fixed windows: never deferred.
+                if (!activity_mode && use_internal_subghz && scheduler->subghz_internal &&
                     subghz_scanner_is_running(scheduler->subghz_internal)) {
                     bool overdue = (now - last_frequency_hop) >=
-                        (scheduler->config.subghz_hop_interval_ms + SUBGHZ_MAX_HOP_DEFER_MS);
+                        (hop_interval_ms + SUBGHZ_MAX_HOP_DEFER_MS);
                     if (!overdue) {
                         if (subghz_decoder_is_active(scheduler->subghz_internal)) {
                             FURI_LOG_D(TAG, "Deferring frequency hop - frame in progress at %lu Hz",
@@ -402,20 +542,42 @@ int32_t scheduler_thread_func(void* context) {
                 }
 
                 if (can_hop) {
+                    // Activity profile: the dwell on the old frequency is one
+                    // window. Close it before the radio is retuned; it is
+                    // reported below, outside the lock.
+                    if (activity_mode) {
+                        // Fresh tick, not the loop's: the locks above may
+                        // have been waited for
+                        activity_report = subghz_activity_end(
+                            scheduler->subghz_activity, furi_get_tick(), &activity_record);
+                    }
+
+                    // Noise floor of the visit about to end. Read before the
+                    // preset cycle and the retune below clear it. Not with a
+                    // listener profile: its dwell, preset and frequency list
+                    // are its own, and an activity profile measures occupancy
+                    // by itself.
+                    if (!profile && !activity_mode && use_internal_subghz &&
+                        scheduler->subghz_internal) {
+                        have_floor = subghz_scanner_get_visit_floor(
+                            scheduler->subghz_internal, &visit_floor);
+                    }
+
                     // Find next valid frequency (skip invalid ones)
                     size_t start_index = scheduler->subghz_frequency_index;
                     size_t attempts = 0;
                     bool found_valid = false;
 
-                    while (attempts < SUBGHZ_FREQUENCY_COUNT) {
+                    while (attempts < freq_count) {
                         scheduler->subghz_frequency_index =
-                            (scheduler->subghz_frequency_index + 1) % SUBGHZ_FREQUENCY_COUNT;
-                        new_freq = SUBGHZ_FREQUENCIES[scheduler->subghz_frequency_index];
+                            (scheduler->subghz_frequency_index + 1) % freq_count;
+                        new_freq = sched_subghz_freq_at(scheduler, scheduler->subghz_frequency_index);
 
                         if (use_internal_subghz && scheduler->subghz_internal) {
                             // When changing frequency, also cycle the preset every full frequency rotation
-                            // This gives coverage of OOK and FSK modulations
-                            if (scheduler->subghz_frequency_index == 0) {
+                            // This gives coverage of OOK and FSK modulations.
+                            // A listener profile keeps its own preset.
+                            if (!profile && scheduler->subghz_frequency_index == 0) {
                                 subghz_scanner_cycle_preset(scheduler->subghz_internal);
                                 FURI_LOG_I(TAG, "Sub-GHz preset cycled after full frequency rotation");
                             }
@@ -429,7 +591,14 @@ int32_t scheduler_thread_func(void* context) {
                                     FURI_LOG_I(TAG, "Sub-GHz scanner restarted at %lu Hz", new_freq);
                                     break;
                                 }
-                            } else if (subghz_scanner_set_frequency(scheduler->subghz_internal, new_freq)) {
+                            } else if (profile &&
+                                       subghz_scanner_get_frequency(scheduler->subghz_internal) == new_freq) {
+                                // Single-frequency profile: stay, do not restart RX
+                                found_valid = true;
+                                break;
+                            } else if (activity_mode ?
+                                           subghz_scanner_retune(scheduler->subghz_internal, new_freq) :
+                                           subghz_scanner_set_frequency(scheduler->subghz_internal, new_freq)) {
                                 found_valid = true;
                                 break;
                             }
@@ -451,10 +620,32 @@ int32_t scheduler_thread_func(void* context) {
                         sched_ext_subghz_send_freq(scheduler, new_freq);
                     }
 
+                    // Next activity window, on whatever frequency the radio
+                    // is on now (the old one again if nothing was retuned)
+                    if (activity_mode && scheduler->subghz_internal &&
+                        subghz_scanner_is_running(scheduler->subghz_internal)) {
+                        subghz_activity_begin(
+                            scheduler->subghz_activity,
+                            profile->probe_type,
+                            subghz_scanner_get_frequency(scheduler->subghz_internal),
+                            profile->activity_threshold_dbm,
+                            furi_get_tick());
+                    }
+
                     hopped = found_valid;
                 }
             }
             furi_mutex_release(scheduler->radio_ctl_mutex);
+
+            // Report the closed activity window (takes the app's lock: outside ours)
+            if (activity_report && scheduler->config.subghz_activity_callback) {
+                scheduler->config.subghz_activity_callback(
+                    &activity_record, scheduler->config.callback_context);
+            }
+            if (activity_mode && !hopped) {
+                // The window was restarted even though nothing was retuned
+                last_frequency_hop = now;
+            }
 
             if (hopped) {
                 furi_mutex_acquire(scheduler->mutex, FuriWaitForever);
@@ -475,7 +666,7 @@ int32_t scheduler_thread_func(void* context) {
                         .current_preset = scheduler->subghz_internal ?
                             subghz_scanner_get_preset(scheduler->subghz_internal) : 0,
                         .frequency_index = scheduler->subghz_frequency_index,
-                        .total_frequencies = SUBGHZ_FREQUENCY_COUNT,
+                        .total_frequencies = (uint8_t)freq_count,
                         .scan_active = 1,
                         .decode_in_progress = scheduler->subghz_internal ?
                             subghz_decoder_is_active(scheduler->subghz_internal) : 0,
@@ -487,10 +678,11 @@ int32_t scheduler_thread_func(void* context) {
                         .hop_count = hop_count,
                         .detection_count = scheduler->subghz_internal ?
                             subghz_scanner_get_detection_count(scheduler->subghz_internal) : 0,
-                        .dwell_time_ms = scheduler->config.subghz_hop_interval_ms,
+                        .dwell_time_ms = hop_interval_ms,
                     };
                     scheduler->config.subghz_status_callback(
-                        &status, scheduler->config.callback_context);
+                        &status, have_floor ? &visit_floor : NULL,
+                        scheduler->config.callback_context);
                 }
             }
         }
@@ -500,11 +692,19 @@ int32_t scheduler_thread_func(void* context) {
         // no internal burst and the phone's BT Serial link is never paused
         // for scanning (it used to be dropped before every burst for a scan
         // that could not detect anything).
+        // A burst lasts 8 s on the ESP32, longer than the default interval
+        // (5 s): a start command during a burst restarts it, which resets the
+        // controller's duplicate filter (every device reported again) and
+        // keeps BLE on the shared radio all the time. So the next burst waits
+        // for the previous one's SCAN_DONE, or EXT_BLE_BURST_GUARD_MS if that
+        // was lost.
         if (scheduler->config.enable_ble && !ble_paused) {
-            if ((now - last_ble_scan) >= scheduler->config.ble_scan_interval_ms) {
+            bool burst_over = !scheduler->ext_ble_burst_running ||
+                              (now - last_ble_scan) >= EXT_BLE_BURST_GUARD_MS;
+            if ((now - last_ble_scan) >= scheduler->config.ble_scan_interval_ms && burst_over) {
                 if (use_external_ble && scheduler->external_radio) {
                     FURI_LOG_I(TAG, "Starting external BLE burst scan");
-                    external_radio_send_command(
+                    scheduler->ext_ble_burst_running = external_radio_send_command(
                         scheduler->external_radio,
                         ExtRadioCmdBleScanStart,
                         NULL, 0);
@@ -617,7 +817,7 @@ int32_t scheduler_thread_func(void* context) {
                 .current_preset = scheduler->subghz_internal ?
                     subghz_scanner_get_preset(scheduler->subghz_internal) : 0,
                 .frequency_index = scheduler->subghz_frequency_index,
-                .total_frequencies = SUBGHZ_FREQUENCY_COUNT,
+                .total_frequencies = (uint8_t)sched_subghz_freq_count(scheduler),
                 .scan_active = scheduler->subghz_internal ?
                     subghz_scanner_is_running(scheduler->subghz_internal) : 0,
                 .decode_in_progress = scheduler->subghz_internal ?
@@ -630,10 +830,11 @@ int32_t scheduler_thread_func(void* context) {
                 .hop_count = hop_count,
                 .detection_count = scheduler->subghz_internal ?
                     subghz_scanner_get_detection_count(scheduler->subghz_internal) : 0,
-                .dwell_time_ms = scheduler->config.subghz_hop_interval_ms,
+                .dwell_time_ms = hop_interval_ms,
             };
+            // Heartbeat: no visit ended, so no floor
             scheduler->config.subghz_status_callback(
-                &status, scheduler->config.callback_context);
+                &status, NULL, scheduler->config.callback_context);
         }
 
         furi_delay_ms(SCHEDULER_TICK_MS);

@@ -183,6 +183,11 @@ object ScanningServiceIpc {
     // answered with MSG_SIGHTING_SERIES (keys in SightingSeriesWire).
     const val MSG_REQUEST_SIGHTING_SERIES = 72
     const val MSG_SIGHTING_SERIES = 171
+    // Client -> service: a detection made from Flipper Zero data in the main process, to be run
+    // through the service's detection processing (KEY_DETECTION_JSON + FlipperIngestWire keys);
+    // answered with MSG_FLIPPER_DETECTION_RESULT. See FlipperIngest.kt.
+    const val MSG_INGEST_FLIPPER_DETECTION = 80
+    const val MSG_FLIPPER_DETECTION_RESULT = 180
     // Service -> client: reply to MSG_REQUEST_ENRICHED_DATA
     const val MSG_ENRICHED_DATA = 137
     // Service -> client: Home flags (mic FGS refused, DB available, high-activity devices,
@@ -196,6 +201,9 @@ object ScanningServiceIpc {
     const val MSG_SHANNON_DATA = 139
     const val KEY_SHANNON_ANOMALIES_JSON = "shannon_anomalies_json"
     const val KEY_SHANNON_STATISTICS_JSON = "shannon_statistics_json"
+    // Service -> client: aircraft receiver snapshot (state, counters, bounded aircraft list)
+    const val MSG_ADSB_DATA = 140
+    const val KEY_ADSB_SNAPSHOT_JSON = "adsb_snapshot_json"
 
     // Sensor streams added for the sensor pages (advanced-data manifest 15f-15i). Each list is
     // bounded (IpcPayloadLimits) and newest first; carried in the existing per-sensor messages.
@@ -418,6 +426,9 @@ object ScanningServiceIpc {
                     MSG_SIGHTING_SERIES -> {
                         connection.deliverSightingSeries(msg.data)
                     }
+                    MSG_FLIPPER_DETECTION_RESULT -> {
+                        connection.deliverFlipperIngestReply(msg.data)
+                    }
                     MSG_ENRICHED_DATA -> {
                         val bundle = msg.data ?: return
                         connection.deliverEnrichedData(
@@ -432,6 +443,9 @@ object ScanningServiceIpc {
                             anomaliesJson = bundle?.getString(KEY_SHANNON_ANOMALIES_JSON),
                             statisticsJson = bundle?.getString(KEY_SHANNON_STATISTICS_JSON)
                         )
+                    }
+                    MSG_ADSB_DATA -> {
+                        connection.updateAdsbData(msg.data?.getString(KEY_ADSB_SNAPSHOT_JSON))
                     }
                     MSG_SERVICE_FLAGS -> {
                         // Decoded here on the handler thread, like the other messages

@@ -25,9 +25,9 @@ class RouteTest {
         // Phase 2 destinations
         "home", "detections", "cellular", "flipper",
         // Phase 3 sensor destinations
-        "bluetooth", "gnss", "cell_info", "cell_timeline",
+        "bluetooth", "gnss", "cell_info", "cell_timeline", "active_probe_history",
         // Settings hierarchy destinations
-        "protection", "automation", "background_scanning", "developer", "esp_sniffer",
+        "protection", "automation", "background_scanning", "developer", "esp_sniffer", "aircraft_receiver",
         "alert_customization",
         // Drones map
         "drones"
@@ -134,7 +134,7 @@ class RouteTest {
 
     @Test
     fun `objects lists every argument-less destination with Phase 2 and 3 routes appended`() {
-        assertEquals(42, Route.objects.size)
+        assertEquals(44, Route.objects.size)
         assertEquals(
             listOf(
                 Route.Home, Route.Detections, Route.Cellular, Route.Flipper,
@@ -145,9 +145,9 @@ class RouteTest {
         assertEquals(
             listOf(
                 Route.Protection, Route.Automation, Route.BackgroundScanning, Route.Developer,
-                Route.EspSniffer, Route.AlertCustomization, Route.Drones
+                Route.EspSniffer, Route.AdsbReceiver, Route.AlertCustomization, Route.Drones
             ),
-            Route.objects.takeLast(7)
+            Route.objects.takeLast(8)
         )
         assertEquals(Route.Main, Route.objects.first())
         assertEquals(Route.TestMode, Route.objects[26])

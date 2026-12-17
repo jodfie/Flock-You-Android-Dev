@@ -309,6 +309,110 @@ class NasMessageParserTest {
         assertNull(event)
     }
 
+    // ==================== Connection refused / ended ====================
+
+    @Test
+    fun `parse LTE Service Reject returns RegistrationReject`() {
+        val event = parser.parse(makeDlFrame(NasPduLocator.Layout.EPS_MM, byteArrayOf(0x4E, 0x09)))
+        val reject = event as NasSignalingEvent.RegistrationReject
+        assertEquals(NasSignalingEvent.REJECT_SERVICE, reject.rejectType)
+        assertEquals(9, reject.causeCode)
+        assertFalse(reject.securityProtected)
+    }
+
+    @Test
+    fun `parse network LTE Detach Request with and without a cause`() {
+        // re-attach required, EMM cause IE 0x53 = 2
+        val withCause = parser.parse(makeDlFrame(NasPduLocator.Layout.EPS_MM, byteArrayOf(0x45, 0x01, 0x53, 0x02)))
+        val detach = withCause as NasSignalingEvent.RegistrationReject
+        assertEquals(NasSignalingEvent.NETWORK_DETACH, detach.rejectType)
+        assertEquals(2, detach.causeCode)
+
+        val noCause = parser.parse(makeDlFrame(NasPduLocator.Layout.EPS_MM, byteArrayOf(0x45, 0x02)))
+        assertEquals(0, (noCause as NasSignalingEvent.RegistrationReject).causeCode)
+    }
+
+    @Test
+    fun `an IMSI detach and the phone's own Detach Request are not reported`() {
+        assertNull(parser.parse(makeDlFrame(NasPduLocator.Layout.EPS_MM, byteArrayOf(0x45, 0x03))))
+        val uplink = SdmSignalingMessage(
+            NasPduLocator.Layout.EPS_MM, isDownlink = false, timestamp = 1L, pdu = byteArrayOf(0x07, 0x45, 0x01)
+        )
+        assertNull(parser.parse(uplink))
+    }
+
+    @Test
+    fun `parse 5G Service Reject and network Deregistration Request`() {
+        val reject = parser.parse(makeDlFrame(NasPduLocator.Layout.FIVEG_MM, byteArrayOf(0x4D, 0x09)))
+        assertEquals(NasSignalingEvent.REJECT_5G_SERVICE, (reject as NasSignalingEvent.RegistrationReject).rejectType)
+        assertEquals(9, reject.causeCode)
+
+        val dereg = parser.parse(makeDlFrame(NasPduLocator.Layout.FIVEG_MM, byteArrayOf(0x47, 0x05, 0x58, 0x07)))
+        assertEquals(NasSignalingEvent.NETWORK_5G_DEREGISTRATION, (dereg as NasSignalingEvent.RegistrationReject).rejectType)
+        assertEquals(7, dereg.causeCode)
+        // 0x45 is the phone's own deregistration request: not handled
+        assertNull(parser.parse(makeDlFrame(NasPduLocator.Layout.FIVEG_MM, byteArrayOf(0x45, 0x01))))
+    }
+
+    @Test
+    fun `parse GSM Location Updating Reject returns RegistrationReject`() {
+        val event = parser.parse(makeDlFrame(NasPduLocator.Layout.GSM_MM, byteArrayOf(0x04, 0x03)))
+        val reject = event as NasSignalingEvent.RegistrationReject
+        assertEquals(NasSignalingEvent.REJECT_LOCATION_UPDATING, reject.rejectType)
+        assertEquals(3, reject.causeCode)
+    }
+
+    // ==================== Security header ====================
+
+    @Test
+    fun `identity request reports whether it carried a NAS security header`() {
+        val plain = parser.parse(makeDlFrame(NasPduLocator.Layout.EPS_MM, byteArrayOf(0x55, 0x01)))
+        assertFalse((plain as NasSignalingEvent.IdentityRequest).securityProtected)
+
+        // Integrity protected (security header type 1): MAC (4), sequence number, inner plain message
+        val protectedPdu = byteArrayOf(0x17, 1, 2, 3, 4, 0x05, 0x07, 0x55, 0x01)
+        val protectedEvent = parser.parse(
+            SdmSignalingMessage(NasPduLocator.Layout.EPS_MM, isDownlink = true, timestamp = 1L, pdu = protectedPdu)
+        )
+        assertTrue((protectedEvent as NasSignalingEvent.IdentityRequest).securityProtected)
+
+        // 5G: extended PD, security header type 2, MAC, sequence number, inner plain message (IMEISV = 5)
+        val nrPdu = byteArrayOf(0x7E, 0x02, 1, 2, 3, 4, 0x05, 0x7E, 0x00, 0x5B, 0x05)
+        val nrEvent = parser.parse(
+            SdmSignalingMessage(NasPduLocator.Layout.FIVEG_MM, isDownlink = true, timestamp = 1L, pdu = nrPdu)
+        )
+        assertEquals(IdentityType.IMEISV, (nrEvent as NasSignalingEvent.IdentityRequest).identityType)
+        assertTrue(nrEvent.securityProtected)
+    }
+
+    // ==================== Phone's Security Mode Complete ====================
+
+    @Test
+    fun `uplink LTE message with security header type 4 is the security mode complete`() {
+        val ciphered = byteArrayOf(0x47, 1, 2, 3, 4, 0x00, 0x5A, 0x11, 0x22)
+        val event = parser.parse(SdmSignalingMessage(NasPduLocator.Layout.EPS_MM, isDownlink = false, timestamp = 1L, pdu = ciphered))
+        assertTrue(event is NasSignalingEvent.SecurityEstablished)
+        assertFalse(event!!.isDownlink)
+
+        val plain = byteArrayOf(0x07, 0x5E)
+        assertTrue(
+            parser.parse(SdmSignalingMessage(NasPduLocator.Layout.EPS_MM, isDownlink = false, timestamp = 1L, pdu = plain))
+                is NasSignalingEvent.SecurityEstablished
+        )
+    }
+
+    @Test
+    fun `other uplink messages are ignored`() {
+        fun up(layout: NasPduLocator.Layout, vararg b: Int) =
+            parser.parse(SdmSignalingMessage(layout, isDownlink = false, timestamp = 1L, pdu = b.map { it.toByte() }.toByteArray()))
+        assertNull(up(NasPduLocator.Layout.EPS_MM, 0x27, 1, 2, 3, 4, 0, 0x11))        // ciphered, existing context
+        assertNull(up(NasPduLocator.Layout.EPS_MM, 0x17, 1, 2, 3, 4, 0, 0x07, 0x48))  // integrity protected TAU request
+        assertNull(up(NasPduLocator.Layout.EPS_MM, 0x07, 0x41))                       // attach request
+        assertNull(up(NasPduLocator.Layout.EPS_MM, 0x07, 0x56))                       // identity response
+        assertNull(up(NasPduLocator.Layout.FIVEG_MM, 0x7E, 0x04, 1, 2, 3, 4, 0))      // 5G is not judged this way
+        assertNull(up(NasPduLocator.Layout.EPS_MM))
+    }
+
     // ==================== Null/Edge Cases ====================
 
     @Test

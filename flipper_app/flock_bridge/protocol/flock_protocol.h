@@ -67,6 +67,14 @@ typedef enum {
     FlockMsgTypeSubGhzConfig = 0x20,     // Configure Sub-GHz listener params
     FlockMsgTypeIrConfig = 0x21,         // Configure IR listener
     FlockMsgTypeNrf24Config = 0x22,      // Configure NRF24 scanner
+    // (0x23-0x25 are the probe envelope below, not passive configs)
+    FlockMsgTypeGpioLoopMeasure = 0x26,  // Inductive-loop frequency measurement on/off
+    FlockMsgTypeNfcVConfig = 0x27,       // ISO 15693 (NFC-V) UID reporting on/off
+
+    // Correlated active-probe envelope requests (outer protocol version is still 1)
+    FlockMsgTypeProbeRequest = 0x23,
+    FlockMsgTypeProbeChunk = 0x24,
+    FlockMsgTypeProbeCancel = 0x25,
 
     // Scanner Status/Metadata Messages
     FlockMsgTypeSubGhzScanStatus = 0x40, // Sub-GHz scanner status/metadata
@@ -74,6 +82,16 @@ typedef enum {
 
     // Active probe result (Flipper -> phone)
     FlockMsgTypeProbeDone = 0x42,        // A probe command completed: payload = [probe message type u8]
+    FlockMsgTypeProbeResult = 0x43,      // Correlated active-probe lifecycle/result
+    FlockMsgTypeProbeObservation = 0x44, // Correlated optional observation
+
+    // Passive listener results (Flipper -> phone)
+    FlockMsgTypeLoopMeasurement = 0x45,  // Inductive-loop measurement (FlockLoopMeasurement)
+    FlockMsgTypePassiveStatus = 0x46,    // Reply to every passive config (FlockPassiveStatus)
+    FlockMsgTypeSubGhzActivity = 0x47,   // Sub-GHz activity window (FlockSubGhzActivity)
+    FlockMsgTypeNrf24Device = 0x48,      // Sniffed nRF24 device (FlockNrf24Device)
+    // There is no IR strobe message: Opticom hits are sent as FlockMsgTypeIrScanResult,
+    // protocol_name "OPTICOM", command = strobe rate in Hz x 10.
 
     FlockMsgTypeError = 0xFF,
 } FlockMessageType;
@@ -89,6 +107,65 @@ typedef enum {
 #define FLOCK_ERR_BUSY             0x04
 #define FLOCK_ERR_TIMEOUT          0x05
 #define FLOCK_ERR_INVALID_PARAM    0x06
+
+#define FLOCK_PROBE_SCHEMA_VERSION_MIN 1
+#define FLOCK_PROBE_SCHEMA_VERSION 2
+#define FLOCK_PROBE_MAX_PARAM_SIZE 2048
+#define FLOCK_PROBE_MAX_CHUNKS 16
+#define FLOCK_PROBE_RESULT_DETAIL_MAX 64
+#define FLOCK_PROBE_OBSERVATION_DATA_MAX 256
+#define FLOCK_PROBE_MAX_OBSERVATIONS 32
+#define FLOCK_PROBE_MAX_OBSERVATION_BYTES 4096
+
+/** Bit n is inner_type - 0x0e. iButton (bit 9) is still NOT_IMPLEMENTED. */
+#define FLOCK_PROBE_IMPLEMENTED_MASK UINT64_C(0x5ff)
+
+typedef enum {
+    FlockProbeResultAccepted = 0,
+    FlockProbeResultCompleted = 1,
+    FlockProbeResultRefused = 2,
+    FlockProbeResultCancelled = 3,
+    FlockProbeResultTimeout = 4,
+    FlockProbeResultInterrupted = 5,
+} FlockProbeResult;
+
+typedef enum {
+    FlockProbeObservationRunLogText = 0,
+    FlockProbeObservationWifiManagement = 1,
+    FlockProbeObservationBleScanResponse = 2,
+    FlockProbeObservationSubGhzDecoderText = 3,
+    FlockProbeObservationRfOutputEvent = 4,
+    FlockProbeObservationTpmsListenWindow = 5,
+} FlockProbeObservationType;
+
+#define FLOCK_PROBE_OBSERVATION_FLAG_OPERATION_TAGGED (1U << 0)
+#define FLOCK_PROBE_OBSERVATION_FLAG_TIME_WINDOW (1U << 1)
+
+typedef enum {
+    FlockProbeRfOutputStart = 1,
+    FlockProbeRfOutputStop = 2,
+} FlockProbeRfOutputEvent;
+
+typedef enum {
+    FlockProbeRfStopNormal = 0,
+    FlockProbeRfStopCancelled = 1,
+    FlockProbeRfStopDisarmed = 2,
+    FlockProbeRfStopDeadline = 3,
+    FlockProbeRfStopHardwareError = 4,
+} FlockProbeRfStopReason;
+
+typedef enum {
+    FlockProbeTpmsPhasePre = 1,
+    FlockProbeTpmsPhasePost = 2,
+} FlockProbeTpmsPhase;
+
+typedef enum {
+    FlockProbeTpmsWindowComplete = 1,
+    FlockProbeTpmsWindowCancelled = 2,
+    FlockProbeTpmsWindowRadioError = 3,
+    FlockProbeTpmsWindowNoDecoder = 4,
+    FlockProbeTpmsWindowCoverageUnknown = 5,
+} FlockProbeTpmsWindowStatus;
 
 // ============================================================================
 // WiFi Security Types
@@ -243,6 +320,24 @@ typedef struct __attribute__((packed)) {
     uint32_t dwell_time_ms;       // Current dwell time per frequency
 } FlockSubGhzScanStatus;
 
+// Noise floor of one finished visit to a hop frequency. Not a wire struct: it
+// is sent as the floor tail of the scan status (see
+// flock_protocol_serialize_subghz_status_with_floor).
+typedef struct {
+    uint32_t frequency;  // Hz, the frequency that was just left
+    int8_t floor_dbm;    // Lowest RSSI sampled during the visit
+    uint8_t samples;     // RSSI samples behind it (saturates at 255)
+    uint8_t decodes;     // Frames decoded during the visit (saturates at 255)
+    uint8_t preset;      // SubGhzPresetType the receiver ran with
+} FlockSubGhzFloor;
+
+// Stable identity of a decoded transmitter (scanners/subghz/subghz_identity.h).
+// Not a wire struct: sent as the identity tail of the scan result.
+typedef struct {
+    uint8_t flags;   // SUBGHZ_IDENTITY_FLAG_*; 0 = no identity
+    uint64_t hash;   // FNV-1a 64 of decoder name + stable frame part
+} FlockSubGhzIdentity;
+
 // BLE device detection structure
 typedef struct __attribute__((packed)) {
     uint8_t mac_address[6];    // MAC address
@@ -320,14 +415,34 @@ typedef struct __attribute__((packed)) {
     uint16_t wips_alert_count;
 } FlockStatusResponse;
 
-// ============================================================================
-// Active Probe Payload Structures
+// Appended capability/arm status; the legacy 23-byte prefix never moves.
+typedef struct __attribute__((packed)) {
+    uint8_t probe_schema_version;
+    uint64_t implemented_probes;
+    uint8_t external_protocol_version;
+    uint32_t external_capabilities;
+    uint8_t probes_armed;
+    uint32_t arm_remaining_ms;
+} FlockProbeStatusTail;
 // ============================================================================
 
 // LF Probe (Tire Kicker) - 125kHz TPMS wake
 typedef struct __attribute__((packed)) {
     uint16_t duration_ms;    // Duration to hold 125kHz carrier (100-5000ms)
 } FlockLfProbePayload;
+
+#define FLOCK_TIRE_FREQUENCY_315 (1U << 0)
+#define FLOCK_TIRE_FREQUENCY_433_92 (1U << 1)
+#define FLOCK_TIRE_WAKE_CONTINUOUS_UNMODULATED_125KHZ 0
+
+/** Correlated schema-2 LF body: exactly eight bytes, with no struct padding on the wire. */
+typedef struct __attribute__((packed)) {
+    uint16_t duration_ms;
+    uint16_t pre_listen_ms_per_frequency;
+    uint16_t post_listen_ms_per_frequency;
+    uint8_t frequency_mask;
+    uint8_t wake_profile;
+} FlockLfProbeV2Payload;
 
 // IR Strobe (Opticom Verifier) - Traffic preemption test
 typedef struct __attribute__((packed)) {
@@ -396,9 +511,27 @@ typedef struct __attribute__((packed)) {
     uint8_t keystrokes[MAX_KEYSTROKE_SIZE]; // HID keycodes
 } FlockNrf24InjectPayload;
 
+// Sub-GHz listener profile ids (probe_type of FlockSubGhzConfigPayload and of
+// FlockSubGhzActivity / FlockPassiveStatus). Never renumber.
+typedef enum {
+    FlockSubGhzProbeTpms = 0,
+    FlockSubGhzProbeP25 = 1,
+    FlockSubGhzProbeLoJack = 2,       // 173.075 MHz: outside every CC1101 band, always refused
+    FlockSubGhzProbePager = 3,
+    FlockSubGhzProbePowerGrid = 4,
+    FlockSubGhzProbeCrane = 5,
+    FlockSubGhzProbeEsl = 6,
+    FlockSubGhzProbeThermal = 7,
+    FlockSubGhzProbeLoRaWan = 8,
+    FlockSubGhzProbeBlindSpotter = 9,
+    FlockSubGhzProbeMicCheck = 10,
+    FlockSubGhzProbeCount,
+    FlockSubGhzProbeStop = 0xFF,      // Stop the listener, back to default hopping
+} FlockSubGhzProbeType;
+
 // Sub-GHz Configuration - Passive scan params
 typedef struct __attribute__((packed)) {
-    uint8_t probe_type;      // 0=TPMS, 1=P25, 2=LoJack, 3=Pager, 4=PowerGrid, 5=Crane, 6=ESL, 7=Thermal
+    uint8_t probe_type;      // FlockSubGhzProbeType
     uint32_t frequency;      // Target frequency (0=default for probe type)
     uint8_t modulation;      // 0=ASK, 1=FSK, 2=GFSK
 } FlockSubGhzConfigPayload;
@@ -412,6 +545,82 @@ typedef struct __attribute__((packed)) {
 typedef struct __attribute__((packed)) {
     uint8_t promiscuous;     // 1=scan all channels for vulnerable devices
 } FlockNrf24ConfigPayload;
+
+// GPIO loop measurement (Inductive Loop) - passive, input only
+#define FLOCK_LOOP_WINDOW_MIN_MS     100
+#define FLOCK_LOOP_WINDOW_MAX_MS     2000
+#define FLOCK_LOOP_WINDOW_DEFAULT_MS 500
+typedef struct __attribute__((packed)) {
+    uint8_t enable;          // 1=measure continuously, 0=stop
+    uint16_t window_ms;      // Measurement window, 100-2000 (0 = default 500)
+} FlockGpioLoopMeasurePayload;
+
+// NFC-V configuration (Vicinity Tracker)
+typedef struct __attribute__((packed)) {
+    uint8_t enable;          // 1=report ISO 15693 tags with their UID, 0=stop
+} FlockNfcVConfigPayload;
+
+// ============================================================================
+// Passive Listener Results (Flipper -> phone)
+// ============================================================================
+// All multi-byte fields little-endian, like every other message.
+
+// One measurement window on one frequency of an activity profile (16 bytes)
+typedef struct __attribute__((packed)) {
+    uint8_t probe_type;       // FlockSubGhzProbeType of the running profile
+    uint32_t frequency;       // Hz
+    int8_t rssi_avg;          // dBm, mean over the window
+    int8_t rssi_peak;         // dBm, maximum in the window
+    uint8_t duty_pct;         // 0-100: share of the window with signal above the threshold
+    uint16_t burst_count;     // Bursts (signal above threshold) in the window
+    uint16_t burst_mean_ms;   // Mean burst length
+    uint16_t burst_period_ms; // Regular burst period, 0 = none found
+    uint16_t window_ms;       // Length of the window
+} FlockSubGhzActivity;
+
+// nRF24 device types (device_type of FlockNrf24Device)
+#define FLOCK_NRF24_DEVICE_UNKNOWN   0
+#define FLOCK_NRF24_DEVICE_LOGITECH  1  // Logitech Unifying
+#define FLOCK_NRF24_DEVICE_MICROSOFT 2
+#define FLOCK_NRF24_DEVICE_OTHER_HID 3
+// flags of FlockNrf24Device
+#define FLOCK_NRF24_FLAG_UNENCRYPTED_KEYS 0x01  // unencrypted keystrokes seen
+
+// A device seen by the ESP32's nRF24 sniffer (11 bytes)
+typedef struct __attribute__((packed)) {
+    uint8_t address[5];
+    uint8_t address_len;      // 3-5
+    uint8_t channel;          // 0-125
+    uint16_t packet_count;
+    uint8_t device_type;      // FLOCK_NRF24_DEVICE_*
+    uint8_t flags;            // FLOCK_NRF24_FLAG_*
+} FlockNrf24Device;
+
+// One inductive-loop measurement window (11 bytes)
+typedef struct __attribute__((packed)) {
+    uint32_t frequency_hz;    // edge_count scaled to one second
+    uint32_t edge_count;      // Rising edges counted in the window
+    uint16_t window_ms;
+    uint8_t stable;           // 1 = same frequency as the previous window (within tolerance)
+} FlockLoopMeasurement;
+
+// status of FlockPassiveStatus
+typedef enum {
+    FlockPassiveListening = 0,
+    FlockPassiveStopped = 1,
+    FlockPassiveFreqUnsupported = 2,  // frequency not supported by the radio
+    FlockPassiveHardwareMissing = 3,  // required radio / hardware missing
+    FlockPassiveBusy = 4,
+    FlockPassiveNotImplemented = 5,
+    FlockPassiveInvalidRequest = 6,   // config frame could not be parsed
+} FlockPassiveStatusCode;
+
+// Reply to every passive config message (0x20-0x22, 0x26, 0x27) (3 bytes)
+typedef struct __attribute__((packed)) {
+    uint8_t config_msg_type;  // The config message answered
+    uint8_t probe_type;       // 0x20: its probe_type; other configs: 0
+    uint8_t status;           // FlockPassiveStatusCode
+} FlockPassiveStatus;
 
 // ============================================================================
 // Function Prototypes - Serialization
@@ -429,6 +638,14 @@ size_t flock_protocol_serialize_wifi_result(
 /**
  * Serialize a Sub-GHz scan result into a buffer.
  * Returns the number of bytes written, or 0 on error.
+ *
+ * Not used by the firmware: every detection is sent as a single-record frame
+ * by flock_protocol_serialize_single_subghz() (handlers/detection_callbacks.c),
+ * which carries the signal-type and identity tails. FlockSubGhzScanResult has
+ * no per-record signal type, so this frame has no signal-type tail and the
+ * phone reads its records as type unknown. Kept for the host tests and the
+ * golden frames (app/src/test/resources/flipper/subghz_golden_frames.txt).
+ * Give the struct a type per record and write the tail before sending it.
  */
 size_t flock_protocol_serialize_subghz_result(
     const FlockSubGhzScanResult* result,
@@ -445,11 +662,35 @@ size_t flock_protocol_serialize_subghz_status(
     size_t buffer_size);
 
 /**
+ * Scan status with the floor tail: the unchanged 28-byte status followed by
+ *   [tail_version u8 = 1][frequency u32 LE][floor_dbm i8][samples u8]
+ *   [decodes u8][preset u8]                                  (9 bytes)
+ * A reader that predates the tail reads the first 28 bytes and ignores the
+ * rest; a reader that knows it treats a 28-byte payload as "no floor", and a
+ * tail with another version as absent. A later version may only append.
+ * With floor == NULL this is flock_protocol_serialize_subghz_status().
+ */
+#define FLOCK_SUBGHZ_FLOOR_TAIL_VERSION 1
+#define FLOCK_SUBGHZ_FLOOR_TAIL_SIZE 9
+size_t flock_protocol_serialize_subghz_status_with_floor(
+    const FlockSubGhzScanStatus* status,
+    const FlockSubGhzFloor* floor,
+    uint8_t* buffer,
+    size_t buffer_size);
+
+/**
  * Serialize a status response into a buffer.
  * Returns the number of bytes written, or 0 on error.
  */
 size_t flock_protocol_serialize_status(
     const FlockStatusResponse* status,
+    uint8_t* buffer,
+    size_t buffer_size);
+
+/** Serialize the unchanged 23-byte prefix plus the appended 19-byte probe tail. */
+size_t flock_protocol_serialize_status_with_probe_tail(
+    const FlockStatusResponse* status,
+    const FlockProbeStatusTail* tail,
     uint8_t* buffer,
     size_t buffer_size);
 
@@ -502,6 +743,59 @@ size_t flock_protocol_create_heartbeat(uint8_t* buffer, size_t buffer_size);
  */
 size_t flock_protocol_create_probe_done(uint8_t probe_type, uint8_t* buffer, size_t buffer_size);
 
+typedef struct __attribute__((packed)) {
+    uint32_t op_id;
+    uint8_t schema;
+    uint8_t inner_type;
+    uint16_t total_param_len;
+    uint16_t chunk_count;
+} FlockProbeRequest;
+
+typedef struct __attribute__((packed)) {
+    uint32_t op_id;
+    uint16_t chunk_index;
+} FlockProbeChunk;
+
+bool flock_protocol_parse_probe_request(
+    const uint8_t* buffer, size_t length, FlockProbeRequest* request);
+bool flock_protocol_parse_probe_chunk(
+    const uint8_t* buffer, size_t length, FlockProbeChunk* chunk);
+bool flock_protocol_parse_probe_cancel(const uint8_t* buffer, size_t length, uint32_t* op_id);
+
+static inline bool flock_protocol_probe_schema_supported(uint8_t schema) {
+    return schema >= FLOCK_PROBE_SCHEMA_VERSION_MIN && schema <= FLOCK_PROBE_SCHEMA_VERSION;
+}
+
+/** Accept one additional observation without crossing the 32-event/4096-byte bounds. */
+bool flock_protocol_probe_observation_fits(
+    uint16_t emitted_count, uint32_t aggregate_bytes, uint16_t data_len);
+
+size_t flock_protocol_create_probe_result(
+    uint32_t op_id, uint8_t schema, uint8_t inner_type, FlockProbeResult result,
+    uint8_t error_code, uint32_t firmware_uptime_ms, const char* detail,
+    uint8_t* buffer, size_t buffer_size);
+
+size_t flock_protocol_create_probe_observation(
+    uint32_t op_id, uint8_t schema, uint8_t inner_type, FlockProbeObservationType observation_type,
+    uint8_t flags, uint32_t observed_uptime_ms, const uint8_t* data, uint16_t data_len,
+    uint8_t* buffer, size_t buffer_size);
+
+/** Exact payload-body serializers for observation types 4 and 5 (no outer frame). */
+size_t flock_protocol_create_rf_output_event_data(
+    uint8_t event, uint32_t frequency_hz, uint16_t planned_duration_ms, uint8_t stop_reason,
+    uint8_t* data, size_t data_size);
+bool flock_protocol_parse_rf_output_event_data(
+    const uint8_t* data, size_t data_size, uint8_t* event, uint32_t* frequency_hz,
+    uint16_t* planned_duration_ms, uint8_t* stop_reason);
+
+size_t flock_protocol_create_tpms_listen_window_data(
+    uint8_t phase, uint8_t window_status, uint32_t frequency_hz, uint16_t actual_duration_ms,
+    uint8_t emitted_decoder_frames, uint16_t preset_mask, uint8_t* data, size_t data_size);
+bool flock_protocol_parse_tpms_listen_window_data(
+    const uint8_t* data, size_t data_size, uint8_t* phase, uint8_t* window_status,
+    uint32_t* frequency_hz, uint16_t* actual_duration_ms, uint8_t* emitted_decoder_frames,
+    uint16_t* preset_mask);
+
 // ============================================================================
 // Lightweight Single-Detection Serializers (stack-friendly)
 // These avoid allocating large result structs on the stack.
@@ -510,10 +804,36 @@ size_t flock_protocol_create_probe_done(uint8_t probe_type, uint8_t* buffer, siz
 /**
  * Serialize a single Sub-GHz detection directly to buffer.
  * Returns the number of bytes written, or 0 on error.
+ *
+ * Signal-type tail: after the detection records the payload carries one byte
+ * per record, the scanner's SubGhzSignalType for it (0 unknown, 1 remote,
+ * 2 sensor, 3 pager, 4 replay, 5 jamming). A reader that predates the tail
+ * takes its record count from the payload length in whole records and never
+ * reads the extra byte; a reader that knows the tail treats a payload without
+ * it as "type unknown". The 29-byte record itself is unchanged.
  */
+#define FLOCK_SUBGHZ_SIGNAL_TYPE_TAIL 1
+/*
+ * Identity tail: when `identity` is given and has any flag set, the type
+ * tail is followed by
+ *   [tail_version u8 = 1][flags u8][hash u64 LE]             (10 bytes)
+ * for the single record. It is shorter than a record, so a reader that
+ * predates it still counts one record and never reads it; a reader that knows
+ * it treats a payload without it (or with another version) as "no identity".
+ * flags without SUBGHZ_IDENTITY_FLAG_PRESENT (hash 0) carry only the code
+ * kind: SUBGHZ_IDENTITY_FLAG_ROLLING for a rolling-code frame with no stable
+ * part to hash (e.g. a dynamic decoder that prints no serial or Fix field),
+ * so the phone can rate a repeated code of it. Readers ignore the hash then.
+ * With no flag at all the frame is byte-identical to the one before the tail
+ * existed.
+ */
+#define FLOCK_SUBGHZ_IDENTITY_TAIL_VERSION 1
+#define FLOCK_SUBGHZ_IDENTITY_TAIL_SIZE 10
 size_t flock_protocol_serialize_single_subghz(
     uint32_t timestamp,
     const FlockSubGhzDetection* detection,
+    uint8_t signal_type,
+    const FlockSubGhzIdentity* identity,
     uint8_t* buffer,
     size_t buffer_size);
 
@@ -567,6 +887,30 @@ size_t flock_protocol_serialize_single_ir(
 size_t flock_protocol_serialize_single_nfc(
     uint32_t timestamp,
     const FlockNfcDetection* detection,
+    uint8_t* buffer,
+    size_t buffer_size);
+
+/**
+ * Passive listener messages (0x45-0x48). Each returns the number of bytes
+ * written, or 0 on error.
+ */
+size_t flock_protocol_serialize_subghz_activity(
+    const FlockSubGhzActivity* activity,
+    uint8_t* buffer,
+    size_t buffer_size);
+
+size_t flock_protocol_serialize_nrf24_device(
+    const FlockNrf24Device* device,
+    uint8_t* buffer,
+    size_t buffer_size);
+
+size_t flock_protocol_serialize_loop_measurement(
+    const FlockLoopMeasurement* measurement,
+    uint8_t* buffer,
+    size_t buffer_size);
+
+size_t flock_protocol_serialize_passive_status(
+    const FlockPassiveStatus* status,
     uint8_t* buffer,
     size_t buffer_size);
 
@@ -641,6 +985,12 @@ bool flock_protocol_parse_lf_probe(
     const uint8_t* buffer,
     size_t length,
     FlockLfProbePayload* payload);
+
+/** Parse and validate the exact eight-byte schema-2 LF frame and its 8000 ms schedule budget. */
+bool flock_protocol_parse_lf_probe_v2(
+    const uint8_t* buffer,
+    size_t length,
+    FlockLfProbeV2Payload* payload);
 
 /**
  * Parse IR strobe (Opticom Verifier) request.
@@ -729,3 +1079,36 @@ bool flock_protocol_parse_subghz_config(
     const uint8_t* buffer,
     size_t length,
     FlockSubGhzConfigPayload* payload);
+
+/**
+ * Parse IR configuration request (0x21).
+ */
+bool flock_protocol_parse_ir_config(
+    const uint8_t* buffer,
+    size_t length,
+    FlockIrConfigPayload* payload);
+
+/**
+ * Parse NRF24 configuration request (0x22).
+ */
+bool flock_protocol_parse_nrf24_config(
+    const uint8_t* buffer,
+    size_t length,
+    FlockNrf24ConfigPayload* payload);
+
+/**
+ * Parse GPIO loop measurement request (0x26). window_ms is returned as sent
+ * (0 = default); the handler applies the default and the 100-2000 limits.
+ */
+bool flock_protocol_parse_gpio_loop_measure(
+    const uint8_t* buffer,
+    size_t length,
+    FlockGpioLoopMeasurePayload* payload);
+
+/**
+ * Parse NFC-V configuration request (0x27).
+ */
+bool flock_protocol_parse_nfcv_config(
+    const uint8_t* buffer,
+    size_t length,
+    FlockNfcVConfigPayload* payload);

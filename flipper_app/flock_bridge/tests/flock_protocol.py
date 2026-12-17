@@ -19,7 +19,11 @@ logger = logging.getLogger(__name__)
 
 FLOCK_PROTOCOL_VERSION = 1
 FLOCK_HEADER_SIZE = 4
-FLOCK_MAX_PAYLOAD_SIZE = 2048
+FLOCK_MAX_PAYLOAD_SIZE = 500
+FLOCK_PROBE_SCHEMA_VERSION = 2
+FLOCK_PROBE_SCHEMA_VERSION_MIN = 1
+FLOCK_PROBE_MAX_PARAM_SIZE = 2048
+FLOCK_PROBE_MAX_CHUNKS = 16
 FLOCK_MAX_MESSAGE_SIZE = FLOCK_HEADER_SIZE + FLOCK_MAX_PAYLOAD_SIZE
 
 # ============================================================================
@@ -65,11 +69,26 @@ class FlockMessageType(IntEnum):
     SUBGHZ_CONFIG = 0x20
     IR_CONFIG = 0x21
     NRF24_CONFIG = 0x22
+    # Correlated active-probe envelope requests
+    PROBE_REQUEST = 0x23
+    PROBE_CHUNK = 0x24
+    PROBE_CANCEL = 0x25
+    # Passive configs, continued
+    GPIO_LOOP_MEASURE = 0x26  # [enable u8][window_ms u16]
+    NFCV_CONFIG = 0x27        # [enable u8]
 
     # Scanner Status/Metadata Messages
     SUBGHZ_SCAN_STATUS = 0x40
     SUBGHZ_DECODED = 0x41
     PROBE_DONE = 0x42  # Active probe completed: payload = probe message type
+    PROBE_RESULT = 0x43
+    PROBE_OBSERVATION = 0x44
+
+    # Passive listener results (Flipper -> phone)
+    LOOP_MEASUREMENT = 0x45
+    PASSIVE_STATUS = 0x46  # Reply to every passive config (0x20-0x22, 0x26, 0x27)
+    SUBGHZ_ACTIVITY = 0x47
+    NRF24_DEVICE = 0x48
 
     ERROR = 0xFF
 
@@ -82,6 +101,50 @@ class FlockErrorCode(IntEnum):
     BUSY = 0x04
     TIMEOUT = 0x05
     INVALID_PARAM = 0x06
+
+
+class SubGhzProbeType(IntEnum):
+    """probe_type of the Sub-GHz config (0x20). Never renumber."""
+    TPMS = 0
+    P25 = 1
+    LOJACK = 2
+    PAGER = 3
+    POWER_GRID = 4
+    CRANE = 5
+    ESL = 6
+    THERMAL = 7
+    LORAWAN = 8
+    BLIND_SPOTTER = 9
+    MIC_CHECK = 10
+    STOP = 0xFF
+
+
+class PassiveStatusCode(IntEnum):
+    LISTENING = 0
+    STOPPED = 1
+    FREQ_UNSUPPORTED = 2
+    HARDWARE_MISSING = 3
+    BUSY = 4
+    NOT_IMPLEMENTED = 5
+    INVALID_REQUEST = 6
+
+
+class FlockProbeResult(IntEnum):
+    ACCEPTED = 0
+    COMPLETED = 1
+    REFUSED = 2
+    CANCELLED = 3
+    TIMEOUT = 4
+    INTERRUPTED = 5
+
+
+class FlockProbeObservationType(IntEnum):
+    RUN_LOG_TEXT = 0
+    WIFI_MANAGEMENT = 1
+    BLE_SCAN_RESPONSE = 2
+    SUBGHZ_DECODER_TEXT = 3
+    RF_OUTPUT_EVENT = 4
+    TPMS_LISTEN_WINDOW = 5
 
 
 class WifiSecurityType(IntEnum):
@@ -335,8 +398,16 @@ class FlockStatusResponse:
     ir_detection_count: int = 0
     nfc_detection_count: int = 0
     wips_alert_count: int = 0
+    probe_schema_version: int = 0
+    implemented_probes: int = 0
+    external_protocol_version: int = 0
+    external_capabilities: int = 0
+    probes_armed: bool = False
+    arm_remaining_ms: int = 0
+    has_probe_status_tail: bool = False
 
-    SIZE = 1 + 1 + 1 + 1 + 1 + 1 + 1 + 4 + 2*6  # 19 bytes
+    SIZE = 1 + 1 + 1 + 1 + 1 + 1 + 1 + 4 + 2*6  # 23 bytes (legacy prefix)
+    SIZE_WITH_PROBE_TAIL = SIZE + 19
 
     def pack(self) -> bytes:
         return struct.pack(
@@ -359,9 +430,11 @@ class FlockStatusResponse:
 
     @classmethod
     def unpack(cls, data: bytes) -> 'FlockStatusResponse':
-        if len(data) < cls.SIZE:
-            raise ValueError(f"Status response too short: {len(data)} < {cls.SIZE}")
+        if len(data) < cls.SIZE or cls.SIZE < len(data) < cls.SIZE_WITH_PROBE_TAIL:
+            raise ValueError(f"Malformed status response length: {len(data)}")
         values = struct.unpack('<BBBBBBBI6H', data[:cls.SIZE])
+        tail = struct.unpack('<BQBIbI', data[cls.SIZE:cls.SIZE_WITH_PROBE_TAIL]) \
+            if len(data) >= cls.SIZE_WITH_PROBE_TAIL else (0, 0, 0, 0, False, 0)
         return cls(
             protocol_version=values[0],
             wifi_board_connected=bool(values[1]),
@@ -376,8 +449,23 @@ class FlockStatusResponse:
             ble_scan_count=values[10],
             ir_detection_count=values[11],
             nfc_detection_count=values[12],
-            wips_alert_count=values[13]
+            wips_alert_count=values[13],
+            probe_schema_version=tail[0],
+            implemented_probes=tail[1],
+            external_protocol_version=tail[2],
+            external_capabilities=tail[3],
+            probes_armed=bool(tail[4]),
+            arm_remaining_ms=tail[5],
+            has_probe_status_tail=len(data) >= cls.SIZE_WITH_PROBE_TAIL
         )
+
+    def pack_with_probe_tail(self) -> bytes:
+        tail = struct.pack(
+            '<BQBIBI', self.probe_schema_version, self.implemented_probes,
+            self.external_protocol_version, self.external_capabilities,
+            1 if self.probes_armed else 0, self.arm_remaining_ms)
+        assert len(tail) == 19
+        return self.pack() + tail
 
 
 @dataclass
@@ -431,6 +519,94 @@ class FlockLfProbePayload:
 
 
 @dataclass
+class FlockLfProbeV2Payload:
+    duration_ms: int = 1000
+    pre_listen_ms_per_frequency: int = 500
+    post_listen_ms_per_frequency: int = 1000
+    frequency_mask: int = 0b11
+    wake_profile: int = 0
+
+    def pack(self) -> bytes:
+        return struct.pack(
+            '<HHHBB', self.duration_ms, self.pre_listen_ms_per_frequency,
+            self.post_listen_ms_per_frequency, self.frequency_mask, self.wake_profile)
+
+    def validate(self) -> None:
+        count = int(bool(self.frequency_mask & 1)) + int(bool(self.frequency_mask & 2))
+        total = self.duration_ms + count * (
+            self.pre_listen_ms_per_frequency + self.post_listen_ms_per_frequency)
+        if not 100 <= self.duration_ms <= 5000:
+            raise ValueError("duration_ms must be 100..5000")
+        if not 0 <= self.pre_listen_ms_per_frequency <= 1000:
+            raise ValueError("pre listen must be 0..1000")
+        if not 0 <= self.post_listen_ms_per_frequency <= 2000:
+            raise ValueError("post listen must be 0..2000")
+        if self.frequency_mask & ~0b11:
+            raise ValueError("unsupported frequency mask")
+        if self.wake_profile != 0:
+            raise ValueError("unsupported wake profile")
+        if total > 8000:
+            raise ValueError("schedule exceeds 8000 ms")
+
+    @classmethod
+    def unpack(cls, data: bytes) -> 'FlockLfProbeV2Payload':
+        if len(data) != 8:
+            raise ValueError("Schema 2 LF body must be exactly eight bytes")
+        payload = cls(*struct.unpack('<HHHBB', data))
+        payload.validate()
+        return payload
+
+
+@dataclass
+class FlockRfOutputEvent:
+    event: int
+    frequency_hz: int = 125000
+    planned_duration_ms: int = 1000
+    stop_reason: int = 0
+
+    def pack(self) -> bytes:
+        if self.event not in (1, 2) or not 0 <= self.stop_reason <= 4:
+            raise ValueError("Invalid RF output event")
+        return struct.pack('<BIHB', self.event, self.frequency_hz,
+                           self.planned_duration_ms, self.stop_reason)
+
+    @classmethod
+    def unpack(cls, data: bytes) -> 'FlockRfOutputEvent':
+        if len(data) != 8:
+            raise ValueError("RF output event must be exactly eight bytes")
+        event = cls(*struct.unpack('<BIHB', data))
+        event.pack()
+        return event
+
+
+@dataclass
+class FlockTpmsListenWindow:
+    phase: int
+    window_status: int
+    frequency_hz: int
+    actual_duration_ms: int
+    emitted_decoder_frames: int
+    preset_mask: int
+
+    def pack(self) -> bytes:
+        if self.phase not in (1, 2) or not 1 <= self.window_status <= 5:
+            raise ValueError("Invalid TPMS listen window")
+        if not 0 <= self.emitted_decoder_frames <= 255:
+            raise ValueError("Decoder-frame count must be saturated to u8")
+        return struct.pack(
+            '<BBIHBH', self.phase, self.window_status, self.frequency_hz,
+            self.actual_duration_ms, self.emitted_decoder_frames, self.preset_mask)
+
+    @classmethod
+    def unpack(cls, data: bytes) -> 'FlockTpmsListenWindow':
+        if len(data) != 11:
+            raise ValueError("TPMS listen window must be exactly eleven bytes")
+        window = cls(*struct.unpack('<BBIHBH', data))
+        window.pack()
+        return window
+
+
+@dataclass
 class FlockIrStrobePayload:
     frequency_hz: int = 14
     duty_cycle: int = 50
@@ -479,6 +655,105 @@ class FlockSubGhzReplayPayload:
         frequency, data_len, repeat_count = struct.unpack('<IHB', data[:7])
         signal_data = data[7:7+data_len]
         return cls(frequency=frequency, data=signal_data, repeat_count=repeat_count)
+
+
+# ============================================================================
+# Passive Listener Messages (all little-endian)
+# ============================================================================
+
+@dataclass
+class FlockSubGhzActivity:
+    """0x47: one measurement window on one frequency of an activity profile."""
+    probe_type: int = 0
+    frequency: int = 0
+    rssi_avg: int = -127
+    rssi_peak: int = -127
+    duty_pct: int = 0
+    burst_count: int = 0
+    burst_mean_ms: int = 0
+    burst_period_ms: int = 0  # 0 = no regular period found
+    window_ms: int = 0
+
+    FORMAT = '<BIbbBHHHH'
+    SIZE = 16
+
+    def pack(self) -> bytes:
+        return struct.pack(self.FORMAT, self.probe_type, self.frequency, self.rssi_avg,
+                           self.rssi_peak, min(self.duty_pct, 100), self.burst_count,
+                           self.burst_mean_ms, self.burst_period_ms, self.window_ms)
+
+    @classmethod
+    def unpack(cls, data: bytes) -> 'FlockSubGhzActivity':
+        if len(data) < cls.SIZE:
+            raise ValueError(f"Sub-GHz activity too short: {len(data)} < {cls.SIZE}")
+        return cls(*struct.unpack(cls.FORMAT, data[:cls.SIZE]))
+
+
+@dataclass
+class FlockNrf24Device:
+    """0x48: a device seen by the nRF24 sniffer."""
+    address: bytes = b'\x00' * 5
+    address_len: int = 5
+    channel: int = 0
+    packet_count: int = 0
+    device_type: int = 0  # 0 unknown, 1 Logitech Unifying, 2 Microsoft, 3 other HID
+    flags: int = 0        # bit0 = unencrypted keystrokes seen
+
+    FORMAT = '<5sBBHBB'
+    SIZE = 11
+
+    def pack(self) -> bytes:
+        return struct.pack(self.FORMAT, self.address[:5].ljust(5, b'\x00'),
+                           min(self.address_len, 5), self.channel, self.packet_count,
+                           self.device_type, self.flags)
+
+    @classmethod
+    def unpack(cls, data: bytes) -> 'FlockNrf24Device':
+        if len(data) < cls.SIZE:
+            raise ValueError(f"nRF24 device too short: {len(data)} < {cls.SIZE}")
+        return cls(*struct.unpack(cls.FORMAT, data[:cls.SIZE]))
+
+
+@dataclass
+class FlockLoopMeasurement:
+    """0x45: one inductive-loop measurement window."""
+    frequency_hz: int = 0
+    edge_count: int = 0
+    window_ms: int = 0
+    stable: int = 0
+
+    FORMAT = '<IIHB'
+    SIZE = 11
+
+    def pack(self) -> bytes:
+        return struct.pack(self.FORMAT, self.frequency_hz, self.edge_count,
+                           self.window_ms, 1 if self.stable else 0)
+
+    @classmethod
+    def unpack(cls, data: bytes) -> 'FlockLoopMeasurement':
+        if len(data) < cls.SIZE:
+            raise ValueError(f"Loop measurement too short: {len(data)} < {cls.SIZE}")
+        return cls(*struct.unpack(cls.FORMAT, data[:cls.SIZE]))
+
+
+@dataclass
+class FlockPassiveStatus:
+    """0x46: reply to a passive config message (0x20-0x22, 0x26, 0x27)."""
+    config_msg_type: int = 0
+    probe_type: int = 0  # 0x20: its probe_type; other configs: 0
+    status: int = 0      # PassiveStatusCode
+
+    FORMAT = '<BBB'
+    SIZE = 3
+
+    def pack(self) -> bytes:
+        return struct.pack(self.FORMAT, self.config_msg_type, self.probe_type, self.status)
+
+    @classmethod
+    def unpack(cls, data: bytes) -> 'FlockPassiveStatus':
+        if len(data) < cls.SIZE:
+            raise ValueError(f"Passive status too short: {len(data)} < {cls.SIZE}")
+        return cls(*struct.unpack(cls.FORMAT, data[:cls.SIZE]))
 
 
 # ============================================================================
@@ -544,6 +819,22 @@ class FlockProtocol:
         return FlockProtocol.create_message(FlockMessageType.LF_PROBE_TX, payload.pack())
 
     @staticmethod
+    def create_lf_probe_schema2(payload: FlockLfProbeV2Payload, op_id: int = 0x78563412) -> List[bytes]:
+        payload.validate()
+        return FlockProtocol.create_probe_request_frames(
+            op_id, FlockMessageType.LF_PROBE_TX, payload.pack(), schema=2)
+
+    @staticmethod
+    def create_probe_observation(op_id: int, schema: int, inner_type: int,
+                                 observation_type: int, data: bytes,
+                                 flags: int = 1, observed_uptime_ms: int = 0) -> bytes:
+        if len(data) > 256:
+            raise ValueError("Observation data too large")
+        payload = struct.pack('<IBBBBIH', op_id, schema, inner_type,
+                              observation_type, flags, observed_uptime_ms, len(data)) + data
+        return FlockProtocol.create_message(FlockMessageType.PROBE_OBSERVATION, payload)
+
+    @staticmethod
     def create_ir_strobe(frequency_hz: int = 14, duty_cycle: int = 50,
                          duration_ms: int = 1000) -> bytes:
         """Create an IR strobe TX message."""
@@ -563,6 +854,127 @@ class FlockProtocol:
         payload = FlockSubGhzReplayPayload(frequency=frequency, data=data,
                                            repeat_count=repeat_count)
         return FlockProtocol.create_message(FlockMessageType.SUBGHZ_REPLAY_TX, payload.pack())
+
+    @staticmethod
+    def create_subghz_config(probe_type: int, frequency: int = 0, modulation: int = 0) -> bytes:
+        """Create a Sub-GHz listener config (0x20). probe_type 0xFF stops the listener."""
+        payload = struct.pack('<BIB', probe_type & 0xFF, frequency, modulation)
+        return FlockProtocol.create_message(FlockMessageType.SUBGHZ_CONFIG, payload)
+
+    @staticmethod
+    def create_ir_config(detect_opticom: bool = True) -> bytes:
+        """Create an IR listener config (0x21). False stops the listener."""
+        return FlockProtocol.create_message(
+            FlockMessageType.IR_CONFIG, struct.pack('<B', 1 if detect_opticom else 0))
+
+    @staticmethod
+    def create_nrf24_config(promiscuous: bool = True) -> bytes:
+        """Create an nRF24 sniffer config (0x22). False stops the sniffer."""
+        return FlockProtocol.create_message(
+            FlockMessageType.NRF24_CONFIG, struct.pack('<B', 1 if promiscuous else 0))
+
+    @staticmethod
+    def create_gpio_loop_measure(enable: bool = True, window_ms: int = 500) -> bytes:
+        """Create a loop measurement config (0x26). window_ms is limited to 100-2000."""
+        window = min(max(window_ms, 100), 2000)
+        return FlockProtocol.create_message(
+            FlockMessageType.GPIO_LOOP_MEASURE, struct.pack('<BH', 1 if enable else 0, window))
+
+    @staticmethod
+    def create_nfcv_config(enable: bool = True) -> bytes:
+        """Create an NFC-V config (0x27)."""
+        return FlockProtocol.create_message(
+            FlockMessageType.NFCV_CONFIG, struct.pack('<B', 1 if enable else 0))
+
+    @staticmethod
+    def parse_subghz_activity(payload: bytes) -> FlockSubGhzActivity:
+        return FlockSubGhzActivity.unpack(payload)
+
+    @staticmethod
+    def parse_nrf24_device(payload: bytes) -> FlockNrf24Device:
+        return FlockNrf24Device.unpack(payload)
+
+    @staticmethod
+    def parse_loop_measurement(payload: bytes) -> FlockLoopMeasurement:
+        return FlockLoopMeasurement.unpack(payload)
+
+    @staticmethod
+    def parse_passive_status(payload: bytes) -> FlockPassiveStatus:
+        return FlockPassiveStatus.unpack(payload)
+
+    @staticmethod
+    def create_probe_request_frames(op_id: int, inner_type: int, params: bytes,
+                                    schema: int = 1) -> List[bytes]:
+        if not 1 <= op_id <= 0xffffffff:
+            raise ValueError("op_id must be nonzero u32")
+        if not 0x0E <= inner_type <= 0x18:
+            raise ValueError("inner_type must be a legacy probe")
+        if not FLOCK_PROBE_SCHEMA_VERSION_MIN <= schema <= FLOCK_PROBE_SCHEMA_VERSION:
+            raise ValueError("unsupported probe schema")
+        if len(params) > FLOCK_PROBE_MAX_PARAM_SIZE:
+            raise ValueError("params too large")
+        chunk_count = 1 if len(params) <= 490 else 1 + (len(params) - 490 + 493) // 494
+        if not 1 <= chunk_count <= FLOCK_PROBE_MAX_CHUNKS:
+            raise ValueError("too many chunks")
+        first = params[:490]
+        request = struct.pack('<IBBHH', op_id, schema, inner_type,
+                              len(params), chunk_count) + first
+        frames = [FlockProtocol.create_message(FlockMessageType.PROBE_REQUEST, request)]
+        offset = len(first)
+        for index in range(1, chunk_count):
+            fragment = params[offset:offset + 494]
+            if not fragment:
+                raise ValueError("empty non-final fragment")
+            chunk = struct.pack('<IH', op_id, index) + fragment
+            frames.append(FlockProtocol.create_message(FlockMessageType.PROBE_CHUNK, chunk))
+            offset += len(fragment)
+        return frames
+
+    @staticmethod
+    def create_probe_cancel(op_id: int) -> bytes:
+        if not 1 <= op_id <= 0xffffffff:
+            raise ValueError("op_id must be nonzero u32")
+        return FlockProtocol.create_message(FlockMessageType.PROBE_CANCEL, struct.pack('<I', op_id))
+
+    @staticmethod
+    def parse_probe_request(payload: bytes) -> Tuple[int, int, int, int, int, bytes]:
+        if not 10 <= len(payload) <= 500:
+            raise ValueError("Malformed probe request length")
+        op_id, schema, inner_type, total, count = struct.unpack('<IBBHH', payload[:10])
+        fragment = payload[10:]
+        if (op_id == 0 or not 1 <= schema <= FLOCK_PROBE_SCHEMA_VERSION or
+                not 0x0E <= inner_type <= 0x18 or total > 2048 or
+                not 1 <= count <= 16 or len(fragment) > 490 or len(fragment) > total):
+            raise ValueError("Malformed probe request")
+        if count == 1 and len(fragment) != total:
+            raise ValueError("Single chunk length mismatch")
+        if count > 1 and not 0 < len(fragment) < total:
+            raise ValueError("First fragment length mismatch")
+        return op_id, schema, inner_type, total, count, fragment
+
+    @staticmethod
+    def parse_probe_result(payload: bytes) -> Tuple[int, int, int, FlockProbeResult, int, int, str]:
+        if not 13 <= len(payload) <= 77:
+            raise ValueError("Malformed probe result length")
+        op_id, schema, inner_type, result, error, uptime, detail_len = struct.unpack('<IBBBBIB', payload[:13])
+        if (op_id == 0 or not 1 <= schema <= FLOCK_PROBE_SCHEMA_VERSION or
+                not 0x0E <= inner_type <= 0x18 or
+                detail_len > 64 or len(payload) != 13 + detail_len):
+            raise ValueError("Malformed probe result")
+        return (op_id, schema, inner_type, FlockProbeResult(result), error, uptime,
+                payload[13:].decode('utf-8', errors='replace'))
+
+    @staticmethod
+    def parse_probe_observation(payload: bytes) -> Tuple[int, int, int, int, int, int, bytes]:
+        if not 14 <= len(payload) <= 270:
+            raise ValueError("Malformed probe observation length")
+        op_id, schema, inner_type, observation_type, flags, uptime, data_len = \
+            struct.unpack('<IBBBBIH', payload[:14])
+        if (op_id == 0 or not 1 <= schema <= FLOCK_PROBE_SCHEMA_VERSION or
+                not 0x0E <= inner_type <= 0x18 or
+                data_len > 256 or len(payload) != 14 + data_len):
+            raise ValueError("Malformed probe observation")
+        return op_id, schema, inner_type, observation_type, flags, uptime, payload[14:]
 
     @staticmethod
     def create_error(error_code: FlockErrorCode, message: str = "") -> bytes:
@@ -635,6 +1047,19 @@ class FlockProtocol:
             detections.append(detection)
             offset += FlockSubGhzDetection.SIZE
         return timestamp, freq_start, freq_end, detections
+
+    @staticmethod
+    def parse_subghz_signal_types(payload: bytes) -> List[int]:
+        """Signal-type tail of a Sub-GHz scan result: one SubGhzSignalType byte per record
+        after the records (0 unknown, 1 remote, 2 sensor, 3 pager, 4 replay, 5 jamming).
+        Empty for a payload without the tail (firmware before FLOCK_SUBGHZ_SIGNAL_TYPE_TAIL)."""
+        if len(payload) < 13:
+            raise ValueError("SubGHz result payload too short")
+        count = min(payload[12], (len(payload) - 13) // FlockSubGhzDetection.SIZE)
+        records_end = 13 + count * FlockSubGhzDetection.SIZE
+        if count == 0 or len(payload) < records_end + count:
+            return []
+        return list(payload[records_end:records_end + count])
 
     @staticmethod
     def parse_subghz_decoded(payload: bytes) -> Tuple[int, int, int, int, str, str]:

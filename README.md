@@ -8,6 +8,10 @@
 
 Flock-You detects surveillance equipment, trackers and IMSI catchers around you: Flock Safety ALPR cameras, police body cameras and radios, AirTags following you, fake cell towers, GPS jammers and more. All detection and analysis runs on the phone; no detection data leaves it.
 
+> [!IMPORTANT]
+> **A phone alone cannot hear everything.** No raw WiFi frames, nothing below 1 GHz, no Zigbee, no infrared, and a sideloaded install is scan-limited by Android.
+> **[What each setup cannot do, and what fills the gap →](docs/CAPABILITY_GAPS.md)** covers every install type and phone, and what an ESP32 board or Flipper Zero adds.
+
 <p align="center">
   <img src="docs/screenshots/ui-rework/01_home.png" width="200" alt="Home: latest detections and sensor status">
   <img src="docs/screenshots/ui-rework/02_detections.png" width="200" alt="Detections list with severity filters">
@@ -25,17 +29,17 @@ Flock-You detects surveillance equipment, trackers and IMSI catchers around you:
 
 ## What it detects
 
-75 device types across seven sensors, matched by 130+ WiFi and Bluetooth name patterns, MAC OUI, service-UUID and company-ID tables, plus behavioural checks.
+77 device types across seven sensors, matched by 130+ WiFi and Bluetooth name patterns, MAC OUI, service-UUID and company-ID tables, plus behavioural checks.
 
 | Sensor | Detects | How |
 |--------|---------|-----|
-| **Bluetooth LE** | AirTag, Tile, SmartTag and other trackers; body cameras, police radios, Raven gunshot detectors, Flipper Zero, Hak5 and SDR tools | Names, service UUIDs, company IDs; following across 3+ places, possession signal, BLE spam |
-| **WiFi** | Flock Safety ALPR, plate readers, forensics kits (Cellebrite, GrayKey), hidden cameras, WiFi Pineapple, drones | SSID patterns, OUIs; evil twin, following network, deauth flood |
-| **Cellular** | IMSI catchers / cell-site simulators | 2G downgrade, unknown or test-network cells (001-01 is always CRITICAL), cell change while stationary, rapid switching, LAC/TAC and signal anomalies |
-| **GNSS** | GPS spoofing and jamming | C/N0 uniformity, geometry, clock, AGC; off by default (urban false positives) |
-| **Ultrasonic** | Ad and cross-device tracking beacons (SilverPush, Alphonso, Shopkick) | FFT of the 18–22 kHz band; needs the microphone and your consent |
-| **Satellite / NTN** | Unexpected satellite links (T-Mobile Starlink, Skylo) | Satellite while terrestrial is available, unknown network name, rapid switching, NR-ARFCN outside NTN bands |
-| **RF** (Flipper Zero) | Jammers, drones, hidden transmitters | Sub-GHz scans (315/433/868/915 MHz) against a baseline; off by default |
+| **Bluetooth LE** | AirTag, Tile, SmartTag and other trackers; body cameras, police radios, Raven gunshot detectors, Flipper Zero, Hak5 and SDR tools | Names, service UUIDs, company IDs; Find My and unwanted-tracking (0xFCB2 / 0xFEAA) adverts, iBeacon / Eddystone; following across 3+ places (survives restarts), possession signal, BLE spam |
+| **WiFi** | Flock Safety ALPR, plate readers, forensics kits (Cellebrite, GrayKey), hidden cameras, WiFi Pineapple, drones | SSID patterns, OUIs, information elements; evil twin (incl. open copy of a protected network), forced disconnects and reconnects, following network across days, deauth flood (raw frames from an add-on only) |
+| **Cellular** | IMSI catchers / cell-site simulators | 2G downgrade (cipher unknown without modem access), unknown or test-network cells (001-01 is always CRITICAL), cell change while stationary, rapid switching, LAC/TAC and signal anomalies, cells and timing advance that do not fit the place; per SIM |
+| **GNSS** | GPS spoofing and jamming | C/N0 flatness against elevation, per-band AGC, position jumps, clock, geometry, passive network-position, raw-measurement, dual-band and barometer cross-checks; off by default (urban false positives) |
+| **Ultrasonic** | Near-ultrasonic beacons and carriers, including ones that follow you; microphone jammers | Frame-by-frame analysis of the 17.5–22 kHz band, described by measured traits (no vendor names); needs the microphone and your consent |
+| **Satellite / NTN** | Unexpected satellite links (T-Mobile Starlink, Skylo) | Satellite while terrestrial is available, unknown network name, rapid switching, NR-ARFCN outside NTN bands, forced onto satellite (interference-type cellular finding, jamming, abrupt terrestrial loss, recent trusted cells: 1 sign LOW ... 3-4 CRITICAL) |
+| **RF** (Flipper Zero; WiFi-scan inferences on the phone) | Jammers, drones, sub-GHz devices that follow you | Flipper sub-GHz scans (300–925 MHz): held carriers, raised noise floor, replayed codes, decoded-device identity (follow their own toggles); on the phone, inferences from WiFi scans (no spectrum; off by default) |
 
 Each detection gets a threat level and a 0–100 score: **CRITICAL** 90–100, **HIGH** 70–89, **MEDIUM** 50–69, **LOW** 30–49, **INFO** 0–29. See [Threat Scoring](docs/detections/THREAT_SCORING_FRAMEWORK.md).
 
@@ -48,7 +52,7 @@ Per-protocol details: [docs/detections](docs/detections/README.md).
 - **Quiet trackers**: optionally silence ordinary nearby AirTags/Tiles/SmartTags; ones that follow you or rate HIGH still alert
 - **Tracker locate**: signal gauge, play-sound on supported tags
 - **Drone Remote ID**: decodes ASTM F3411 broadcasts, live drone map, flight replay, approach/circling/following alerts
-- **On-device AI analysis** (optional): Gemini Nano or a downloaded Gemma model via MediaPipe; rule-based analysis when neither is available
+- **On-device AI analysis** (optional): Gemini Nano, or a downloaded Gemma model run by MediaPipe (`.task`) or LiteRT-LM (`.litertlm`, the AI Edge Gallery format); rule-based analysis when neither is available
 - **Place baselines**: learns what is normal at a place and silences it (never for critical, cellular or behavioural detections)
 - **Device integrity**: stalkerware audit, mic/camera in-use monitor, USB findings, 2G exposure
 - **Bug sweep**: magnetometer sweep and camera IR-LED spotter
@@ -78,6 +82,8 @@ Per-protocol details: [docs/detections](docs/detections/README.md).
 
 Flock Bridge also has active probes (Sub-GHz replay, TPMS wake-up, keyboard injection, and more). They transmit: use them only where you are authorized.
 
+Which gap each add-on fills, per install type and phone: [What each setup cannot do](docs/CAPABILITY_GAPS.md).
+
 Several of these are newer than the core app; each release's notes list what has and has not been verified on real hardware.
 
 ## Install
@@ -93,7 +99,7 @@ apksigner verify --print-certs FlockYou-sideload-v<version>.apk   # compare with
 gh attestation verify FlockYou-sideload-v<version>.apk --owner MaxwellDPS
 ```
 
-**From source** (JDK 17, Android SDK 34):
+**From source** (JDK 21, Android SDK 34):
 
 ```bash
 git clone https://github.com/MaxwellDPS/Flock-You-Android.git
@@ -117,6 +123,11 @@ cd Flock-You-Android
 ./gradlew assembleOemRelease        # platform-signed; OEM_FEATURE_* flags in gradle.properties
 ```
 
+What each variant still misses: [capability gaps](docs/CAPABILITY_GAPS.md).
+
+> [!WARNING]
+> **The OEM build is not for a daily phone.** It runs on [ChaOS](https://github.com/MaxwellDPS/ChaOS), a GrapheneOS fork that bundles the app platform-signed, and it trades OS hardening and battery life for visibility. Keep it on a dedicated survey device; use the sideload build on your everyday phone. [How ChaOS applies the OEM install, and why not daily →](docs/CAPABILITY_GAPS.md#4-the-oem-image-chaos)
+
 ROM integration (GrapheneOS, CalyxOS, LineageOS): `./system/integrate-grapheneos.sh ~/grapheneos [platform|presigned]`. See [OEM_INTEGRATION.md](OEM_INTEGRATION.md).
 
 ## Development
@@ -134,7 +145,7 @@ Architecture and conventions: [CLAUDE.md](CLAUDE.md). Contributing: [CONTRIBUTIN
 | | |
 |-|-|
 | [Detection system](docs/detections/README.md) | [BLE trackers](docs/detections/BLE_TRACKER_DETECTION.md) · [IMSI catchers](docs/detections/CELLULAR_IMSI_DETECTION.md) · [GNSS](docs/detections/GNSS_SPOOFING_DETECTION.md) · [Satellite](docs/SATELLITE_MONITORING.md) |
-| Hardware | [Flock Bridge](flipper_app/flock_bridge/README.md) · [ESP32 sniffer protocol](docs/ESP32_SNIFFER_PROTOCOL.md) · [WiFi monitor daemon](docs/WIFI_MONITOR_DAEMON.md) · [Shannon](oem/SHANNON_INTEGRATION.md) |
+| Hardware | [Capability gaps](docs/CAPABILITY_GAPS.md) · [Flock Bridge](flipper_app/flock_bridge/README.md) · [ESP32 sniffer protocol](docs/ESP32_SNIFFER_PROTOCOL.md) · [WiFi monitor daemon](docs/WIFI_MONITOR_DAEMON.md) · [Shannon](oem/SHANNON_INTEGRATION.md) |
 | Formats | [Signature packs](docs/SIGNATURE_PACKS.md) · [Evidence bundle](docs/EVIDENCE_BUNDLE_FORMAT.md) · [Scan capture](docs/SCAN_CAPTURE_FORMAT.md) |
 
 ## Resources

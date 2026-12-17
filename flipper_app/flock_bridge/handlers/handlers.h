@@ -19,11 +19,19 @@
 // Note: FlockSubGhzDetection, FlockBleDevice, FlockIrDetection, FlockNfcDetection
 // are defined in protocol/flock_protocol.h which is included above.
 
-void on_subghz_detection(const FlockSubGhzDetection* detection, void* context);
-void on_subghz_scan_status(const FlockSubGhzScanStatus* status, void* context);
+void on_subghz_detection(
+    const FlockSubGhzDetection* detection,
+    uint8_t signal_type,
+    const FlockSubGhzIdentity* identity,
+    void* context);
+void on_subghz_scan_status(
+    const FlockSubGhzScanStatus* status,
+    const FlockSubGhzFloor* floor,
+    void* context);
 void on_subghz_decoded(const FlockSubGhzDetection* detection, const char* decoded_text, void* context);
+void on_subghz_activity(const FlockSubGhzActivity* activity, void* context);
 void on_ble_detection(const FlockBleDevice* device, void* context);
-void on_wifi_detection(const FlockWifiNetwork* network, void* context);
+bool on_wifi_detection(const FlockWifiNetwork* network, void* context);
 void on_wifi_deauth(const uint8_t* bssid, const uint8_t* target, uint8_t reason, uint32_t count, void* context);
 void on_wips_alert(const FlockWipsAlert* alert, void* context);
 void on_ir_detection(const FlockIrDetection* detection, void* context);
@@ -44,6 +52,10 @@ void flock_bridge_data_received(void* context, uint8_t* data, size_t length);
 void flock_bridge_usb_data_received(void* context, uint8_t* data, size_t length);
 void flock_bridge_bt_data_received(void* context, uint8_t* data, size_t length);
 
+/** Runtime-worker entry point; unlike RX dispatch this may run for the bounded operation duration. */
+void flock_bridge_execute_probe(
+    FlockBridgeApp* app, uint8_t type, const uint8_t* buffer, size_t buffer_len);
+
 // ============================================================================
 // Settings - Persistence and configuration
 // ============================================================================
@@ -51,7 +63,7 @@ void flock_bridge_bt_data_received(void* context, uint8_t* data, size_t length);
 // Settings file path and constants
 #define FLOCK_SETTINGS_PATH APP_DATA_PATH("settings.bin")
 #define FLOCK_SETTINGS_MAGIC 0x464C4F43  // "FLOC"
-#define FLOCK_SETTINGS_VERSION 2  // Bumped to reset saved settings
+#define FLOCK_SETTINGS_VERSION 3  // v2 prefix + appended background_wifi_active_policy (default OFF)
 
 // Settings file structure
 typedef struct __attribute__((packed)) {

@@ -9,6 +9,8 @@
 
 #include "detection_scheduler.h"
 #include "../subghz/subghz_scanner.h"
+#include "../subghz/subghz_profiles.h"
+#include "../subghz/subghz_activity.h"
 #include "../ble/ble_scanner.h"
 #include "../ir/ir_scanner.h"
 #include "../nfc/nfc_scanner.h"
@@ -67,6 +69,9 @@ struct DetectionScheduler {
     uint32_t last_ble_scan;
     uint32_t last_wifi_scan;
     uint32_t start_time;
+    // An external BLE burst (8 s on the ESP32) is running: set when the start
+    // command is sent, cleared by RESP_BLE_SCAN_DONE (sched_callbacks.c).
+    volatile bool ext_ble_burst_running;
 
     // Thread
     FuriThread* scheduler_thread;
@@ -99,10 +104,43 @@ struct DetectionScheduler {
     bool ext_subghz_rx_active;     // RX start was sent and not stopped since
     uint32_t ext_subghz_rx_started_at;
 
+    // Sub-GHz listener profile (radio_ctl_mutex). NULL = default hopping.
+    // Points at the static profile table, or at subghz_profile_storage when
+    // the phone asked for one specific frequency.
+    const SubGhzProfile* subghz_profile;
+    SubGhzProfile subghz_profile_storage;
+    uint32_t subghz_profile_override_freq;
+    // Set when the profile changed; the scheduler thread then loads the preset,
+    // retunes and (activity mode) opens the first window.
+    bool subghz_profile_dirty;
+    // Activity detector, allocated with the first activity profile and kept
+    // until the scheduler is freed (the scanner worker holds a pointer to it).
+    SubGhzActivity* subghz_activity;
+
     // Throttle for external raw captures (external radio worker thread only)
     uint32_t ext_subghz_last_report_time;
     uint32_t ext_subghz_last_report_freq;
 };
+
+// ============================================================================
+// Sub-GHz hop list
+// ============================================================================
+// The list the scheduler hops: the profile's while one is set, otherwise the
+// default table. Callers hold radio_ctl_mutex, or only read for status.
+
+static inline size_t sched_subghz_freq_count(const DetectionScheduler* scheduler) {
+    const SubGhzProfile* profile = scheduler->subghz_profile;
+    return (profile && profile->frequency_count > 0) ?
+        profile->frequency_count : SUBGHZ_FREQUENCY_COUNT;
+}
+
+static inline uint32_t sched_subghz_freq_at(const DetectionScheduler* scheduler, size_t index) {
+    const SubGhzProfile* profile = scheduler->subghz_profile;
+    if (profile && profile->frequency_count > 0) {
+        return profile->frequencies[index % profile->frequency_count];
+    }
+    return SUBGHZ_FREQUENCIES[index % SUBGHZ_FREQUENCY_COUNT];
+}
 
 // ============================================================================
 // Internal Callback Declarations
@@ -111,6 +149,7 @@ struct DetectionScheduler {
 void scheduler_subghz_callback_impl(
     const FlockSubGhzDetection* detection,
     SubGhzSignalType signal_type,
+    const FlockSubGhzIdentity* identity,
     void* context);
 
 void scheduler_subghz_decoded_callback_impl(
@@ -122,7 +161,7 @@ void scheduler_ble_callback_impl(
     const BleDeviceExtended* device,
     void* context);
 
-void scheduler_wifi_callback_impl(
+bool scheduler_wifi_callback_impl(
     const WifiNetworkExtended* network,
     void* context);
 

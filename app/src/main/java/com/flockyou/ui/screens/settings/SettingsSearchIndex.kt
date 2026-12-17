@@ -106,6 +106,8 @@ fun buildSettingsSearchEntries(
         "flipper", "sub-ghz", "subghz", "rf scanning", "fap", "wips")
     e("esp_sniffer", "USB sniffer board", G_DEVICES, Route.EspSniffer,
         "esp32", "usb sniffer", "zigbee", "802.15.4", "thread", "nrf24", "sniffer", "board")
+    e("aircraft_receiver", "Aircraft receiver", G_DEVICES, Route.AdsbReceiver,
+        "aircraft", "ads-b", "adsb", "plane", "helicopter", "1090", "rtl-sdr", "sdr", "usb receiver")
     e("active_probes", "Active probes", G_DEVICES, Route.ActiveProbes,
         "probe", "probes", "tpms", "wake")
     e("on_device_ai", "On-device AI", G_DEVICES, Route.AiSettings,
@@ -130,6 +132,10 @@ fun buildSettingsSearchEntries(
     e("drones_remote_id", "Drones and Remote ID", G_PROTECTION + SEP + sensorDisplayName(ProtectionSensors.BLE),
         Route.ProtectionSensor(ProtectionSensors.BLE),
         "drone", "drones", "remote id", "uas", "dji", "opendroneid")
+    e("satellite_service_expected", "My carrier or phone has satellite service",
+        G_PROTECTION + SEP + sensorDisplayName(ProtectionSensors.SATELLITE),
+        Route.ProtectionSensor(ProtectionSensors.SATELLITE),
+        "satellite", "expected", "allowlist", "direct to cell", "sos", "starlink", "skylo", "carrier")
     if (shannonSwitchVisible) {
         e("shannon_diagnostics", "Modem diagnostics (Shannon)",
             G_PROTECTION + SEP + sensorDisplayName(ProtectionSensors.CELLULAR),

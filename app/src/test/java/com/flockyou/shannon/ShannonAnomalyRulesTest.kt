@@ -1,0 +1,327 @@
+package com.flockyou.shannon
+
+import com.flockyou.shannon.sdm.AuthType
+import com.flockyou.shannon.sdm.CipherAlgorithm
+import com.flockyou.shannon.sdm.IdentityType
+import com.flockyou.shannon.sdm.IntegrityAlgorithm
+import com.flockyou.shannon.sdm.NasSignalingEvent
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class ShannonAnomalyRulesTest {
+
+    private val rules = ShannonAnomalyRules(newId = { "id" })
+
+    private fun identity(type: IdentityType, rat: AuthType = AuthType.LTE, protected: Boolean = false, at: Long = 1_000L) =
+        NasSignalingEvent.IdentityRequest(0L, at, type, rat, isDownlink = true, securityProtected = protected)
+
+    private fun reject(type: String, cause: Int, at: Long) =
+        NasSignalingEvent.RegistrationReject(0L, at, type, cause, isDownlink = true)
+
+    private fun smc(cipher: CipherAlgorithm, integrity: IntegrityAlgorithm?, rat: AuthType = AuthType.LTE) =
+        NasSignalingEvent.SecurityModeCommand(0L, 1_000L, cipher, integrity, rat, isDownlink = true)
+
+    private fun eval(event: NasSignalingEvent) = rules.evaluate(event).anomalies
+    private fun one(event: NasSignalingEvent) = eval(event).single()
+    private fun established(at: Long) = NasSignalingEvent.SecurityEstablished(0L, at, AuthType.LTE, isDownlink = false)
+    private val hold = ShannonAnomalyRules.OUTCOME_HOLD_MS
+
+    // ---- plain LTE IMSI request: held for its outcome
+
+    @Test
+    fun `a plain LTE IMSI request is held, then reported at its full rating when nothing follows`() {
+        assertTrue(eval(identity(IdentityType.IMSI, at = 10_000L)).isEmpty())
+        assertNull(rules.flush(10_000L + hold))
+        val anomaly = rules.flush(10_000L + hold + 1)!!
+        assertEquals(ShannonAnomalyType.IMSI_PAGING, anomaly.type)
+        assertEquals(ShannonSeverity.CRITICAL, anomaly.severity)
+        assertEquals(0.85f, anomaly.confidence, 0.0001f)
+        assertEquals(10_000L, anomaly.timestamp)
+        assertNull(rules.flush(10_000L + hold + 2))
+    }
+
+    @Test
+    fun `a plain LTE IMSI request followed by the phone's security mode complete is lowered`() {
+        eval(identity(IdentityType.IMSI, at = 10_000L))
+        val anomaly = one(established(12_000L))
+        assertEquals(ShannonAnomalyType.IMSI_PAGING, anomaly.type)
+        assertEquals(ShannonSeverity.LOW, anomaly.severity)
+        assertEquals("secured connection established", anomaly.details["outcome"])
+        assertEquals(10_000L, anomaly.timestamp)
+        assertNull(rules.flush(10_000L + hold + 1))
+        // the network proved itself: a later reject is not tied to the request
+        assertTrue(eval(reject("TAU_REJECT", 7, 13_000L)).isEmpty())
+    }
+
+    @Test
+    fun `nothing the network sends lowers the rating`() {
+        eval(identity(IdentityType.IMSI, at = 10_000L))
+        // a normal-looking security mode command is downlink: anyone can send it
+        assertTrue(eval(smc(CipherAlgorithm.EEA2, IntegrityAlgorithm.EIA2)).isEmpty())
+        assertEquals(ShannonSeverity.CRITICAL, rules.flush(10_000L + hold + 1)!!.severity)
+    }
+
+    @Test
+    fun `security mode complete after the hold does not lower the rating`() {
+        eval(identity(IdentityType.IMSI, at = 10_000L))
+        val anomaly = one(established(10_000L + hold + 1))
+        assertEquals(ShannonSeverity.CRITICAL, anomaly.severity)
+    }
+
+    @Test
+    fun `security mode complete with no request held is not an anomaly`() {
+        assertTrue(eval(established(1_000L)).isEmpty())
+    }
+
+    @Test
+    fun `a second IMSI request releases the first and both keep the full rating`() {
+        eval(identity(IdentityType.IMSI, at = 10_000L))
+        val both = eval(identity(IdentityType.IMSI, at = 11_000L))
+        assertEquals(2, both.size)
+        assertTrue(both.all { it.severity == ShannonSeverity.CRITICAL && it.confidence == 0.85f })
+        // nothing left to lower
+        assertTrue(eval(established(12_000L)).isEmpty())
+    }
+
+    @Test
+    fun `a null cipher after the request releases it at its full rating`() {
+        eval(identity(IdentityType.IMSI, at = 10_000L))
+        val found = eval(smc(CipherAlgorithm.EEA0, IntegrityAlgorithm.EIA0))
+        assertEquals(listOf(ShannonAnomalyType.IMSI_PAGING, ShannonAnomalyType.NULL_CIPHER), found.map { it.type })
+        assertEquals(ShannonSeverity.CRITICAL, found[0].severity)
+        assertTrue(eval(established(11_000L)).isEmpty())
+    }
+
+    @Test
+    fun `reset releases a held request at its full rating`() {
+        eval(identity(IdentityType.IMSI, at = 10_000L))
+        assertEquals(ShannonSeverity.CRITICAL, rules.reset()!!.severity)
+        assertNull(rules.reset())
+        assertTrue(eval(reject(NasSignalingEvent.REJECT_ATTACH, 7, 11_000L)).isEmpty())
+    }
+
+    @Test
+    fun `a plain GSM IMSI request is reported at once and never lowered`() {
+        val anomaly = one(identity(IdentityType.IMSI, AuthType.GSM, at = 10_000L))
+        assertEquals(ShannonSeverity.CRITICAL, anomaly.severity)
+        assertEquals(0.85f, anomaly.confidence, 0.0001f)
+        assertTrue(eval(established(11_000L)).isEmpty())
+    }
+
+    @Test
+    fun `an IMSI request after authentication is rated higher, at once`() {
+        val anomaly = one(identity(IdentityType.IMSI, protected = true))
+        assertEquals(ShannonSeverity.CRITICAL, anomaly.severity)
+        assertEquals(0.95f, anomaly.confidence, 0.0001f)
+    }
+
+    // ---- device identity
+
+    @Test
+    fun `a plain IMEI request on LTE or 5G is a low anomaly`() {
+        for (rat in listOf(AuthType.LTE, AuthType.NR_5G)) {
+            for (type in listOf(IdentityType.IMEI, IdentityType.IMEISV)) {
+                val anomaly = one(identity(type, rat))
+                assertEquals(ShannonAnomalyType.DEVICE_IDENTITY_REQUEST, anomaly.type)
+                assertEquals(ShannonSeverity.LOW, anomaly.severity)
+            }
+        }
+    }
+
+    @Test
+    fun `a protected IMEI request and a GSM one are not anomalies`() {
+        assertTrue(eval(identity(IdentityType.IMEISV, protected = true)).isEmpty())
+        assertTrue(eval(identity(IdentityType.IMEI, AuthType.GSM)).isEmpty())
+    }
+
+    // ---- identity taken, then connection refused
+
+    @Test
+    fun `a reject on its own is not an anomaly`() {
+        assertTrue(eval(reject(NasSignalingEvent.REJECT_ATTACH, 7, 1_000L)).isEmpty())
+        assertTrue(eval(reject(NasSignalingEvent.REJECT_SERVICE, 9, 2_000L)).isEmpty())
+    }
+
+    @Test
+    fun `IMSI request followed by a reject reports the request in full and the follow-up`() {
+        eval(identity(IdentityType.IMSI, at = 10_000L))
+        val found = eval(reject("TAU_REJECT", 7, 15_000L))
+        assertEquals(2, found.size)
+        assertEquals(ShannonSeverity.CRITICAL, found[0].severity)
+        assertEquals(0.85f, found[0].confidence, 0.0001f)
+        val followUp = found[1]
+        assertEquals(ShannonSeverity.HIGH, followUp.severity)
+        assertEquals("TAU_REJECT", followUp.details["followUp"])
+        assertEquals("5", followUp.details["secondsAfterIdentityRequest"])
+        assertTrue(followUp.description.contains("cause #7"))
+        // Reported once
+        assertTrue(eval(reject("TAU_REJECT", 7, 16_000L)).isEmpty())
+        assertNull(rules.flush(10_000L + hold + 1))
+    }
+
+    @Test
+    fun `a reject after the hold but inside the window still raises the follow-up`() {
+        eval(identity(IdentityType.IMSI, at = 10_000L))
+        assertNotNull(rules.flush(10_000L + hold + 1))
+        val followUp = one(reject(NasSignalingEvent.NETWORK_DETACH, 0, 10_000L + hold + 2_000L))
+        assertEquals(ShannonSeverity.HIGH, followUp.severity)
+        assertEquals("0", followUp.details["cause"])
+        assertTrue(!followUp.description.contains("cause #"))
+    }
+
+    @Test
+    fun `a reject after the window is not tied to the IMSI request`() {
+        eval(identity(IdentityType.IMSI, AuthType.GSM, at = 10_000L))
+        val late = 10_000L + ShannonAnomalyRules.IDENTITY_THEN_DROP_WINDOW_MS + 1
+        assertTrue(eval(reject(NasSignalingEvent.REJECT_ATTACH, 7, late)).isEmpty())
+        assertTrue(eval(reject(NasSignalingEvent.REJECT_ATTACH, 7, late + 1)).isEmpty())
+    }
+
+    @Test
+    fun `attach reject cause 8 releases the request in full but adds no follow-up`() {
+        eval(identity(IdentityType.IMSI, at = 10_000L))
+        val found = eval(reject(NasSignalingEvent.REJECT_ATTACH, 8, 11_000L))
+        assertEquals(1, found.size)
+        assertEquals(ShannonSeverity.CRITICAL, found[0].severity)
+        // a different refusal straight after still counts
+        assertEquals(ShannonSeverity.HIGH, one(reject(NasSignalingEvent.REJECT_SERVICE, 9, 12_000L)).severity)
+    }
+
+    @Test
+    fun `an IMEI request does not arm the follow-up rule`() {
+        eval(identity(IdentityType.IMEI, at = 10_000L))
+        assertTrue(eval(reject(NasSignalingEvent.REJECT_ATTACH, 7, 11_000L)).isEmpty())
+    }
+
+    @Test
+    fun `every verdict carries a reason and every event a summary`() {
+        val events = listOf(
+            identity(IdentityType.IMSI), identity(IdentityType.IMEI), smc(CipherAlgorithm.EEA2, IntegrityAlgorithm.EIA2),
+            established(2_000L), reject(NasSignalingEvent.REJECT_SERVICE, 9, 3_000L),
+            NasSignalingEvent.SilentSms(0L, 1L, isDownlink = true)
+        )
+        for (event in events) {
+            assertTrue(rules.evaluate(event).reason.isNotBlank())
+            assertTrue(ShannonAnomalyRules.summary(event).isNotBlank())
+        }
+        assertEquals("Identity request: IMSI, plain, LTE/4G", ShannonAnomalyRules.summary(identity(IdentityType.IMSI)))
+        assertEquals("Service reject #9, plain", ShannonAnomalyRules.summary(reject(NasSignalingEvent.REJECT_SERVICE, 9, 1L)))
+    }
+
+    // ---- LTE RRC
+
+    private fun redirect(cause: String?, at: Long = 1_000L) =
+        NasSignalingEvent.Forced2gRedirect(0L, at, "LTE/4G", isDownlink = true, releaseCause = cause)
+
+    @Test
+    fun `redirect to 2G is high, medium when marked as call fallback`() {
+        val forced = one(redirect("other"))
+        assertEquals(ShannonAnomalyType.FORCED_2G, forced.type)
+        assertEquals(ShannonSeverity.HIGH, forced.severity)
+        assertEquals("other", forced.details["releaseCause"])
+
+        val fallback = one(redirect(com.flockyou.shannon.sdm.LteRrcParser.RELEASE_CAUSE_CS_FALLBACK))
+        assertEquals(ShannonSeverity.MEDIUM, fallback.severity)
+        assertEquals(ShannonSeverity.HIGH, one(redirect(null)).severity)
+    }
+
+    @Test
+    fun `redirect to 2G releases a held IMSI request at its full rating`() {
+        eval(identity(IdentityType.IMSI, at = 10_000L))
+        val found = eval(redirect("other", at = 11_000L))
+        assertEquals(listOf(ShannonAnomalyType.IMSI_PAGING, ShannonAnomalyType.FORCED_2G), found.map { it.type })
+        assertEquals(ShannonSeverity.CRITICAL, found[0].severity)
+    }
+
+    @Test
+    fun `cell ranking 2G above itself is high, 3G medium, and leaves a held request alone`() {
+        fun ranked(rat: String) = NasSignalingEvent.LegacyReselectionPriority(0L, 11_000L, true, rat, 7, 6)
+        eval(identity(IdentityType.IMSI, at = 10_000L))
+        val to2g = eval(ranked("2G")).single() // broadcast: says nothing about this phone's connection
+        assertEquals(ShannonAnomalyType.LEGACY_PRIORITY, to2g.type)
+        assertEquals(ShannonSeverity.HIGH, to2g.severity)
+        assertEquals("7", to2g.details["legacyPriority"])
+        assertEquals("6", to2g.details["servingPriority"])
+        assertEquals(ShannonSeverity.MEDIUM, eval(ranked("3G")).single().severity)
+        assertTrue(ShannonAnomalyRules.summary(ranked("2G")).contains("2G priority 7"))
+    }
+
+    @Test
+    fun `no reselection settings is a weak finding`() {
+        val anomaly = one(NasSignalingEvent.NoReselectionInfo(0L, 1_000L, true))
+        assertEquals(ShannonAnomalyType.NO_RESELECTION_INFO, anomaly.type)
+        assertEquals(ShannonSeverity.LOW, anomaly.severity)
+    }
+
+    @Test
+    fun `handover to 2G and handover null cipher`() {
+        val handover = NasSignalingEvent.Forced2gRedirect(0L, 1_000L, "LTE/4G", true, "handover")
+        assertEquals(ShannonSeverity.HIGH, one(handover).severity)
+        assertTrue(ShannonAnomalyRules.summary(handover).startsWith("Handover to 2G"))
+        val nullCipher = one(
+            NasSignalingEvent.SecurityModeCommand(
+                0L, 1_000L, CipherAlgorithm.EEA0, IntegrityAlgorithm.EIA2, AuthType.LTE, true,
+                com.flockyou.shannon.sdm.SecurityLayer.RRC_HANDOVER
+            )
+        )
+        assertEquals(ShannonSeverity.CRITICAL, nullCipher.severity)
+        assertTrue(nullCipher.description.contains("after a handover"))
+    }
+
+    @Test
+    fun `radio link null cipher is critical and says which layer`() {
+        val event = NasSignalingEvent.SecurityModeCommand(
+            0L, 1_000L, CipherAlgorithm.EEA0, IntegrityAlgorithm.EIA2, AuthType.LTE, isDownlink = true,
+            layer = com.flockyou.shannon.sdm.SecurityLayer.RRC
+        )
+        val anomaly = one(event)
+        assertEquals(ShannonAnomalyType.NULL_CIPHER, anomaly.type)
+        assertEquals(ShannonSeverity.CRITICAL, anomaly.severity)
+        assertEquals("RRC", anomaly.details["layer"])
+        assertTrue(anomaly.description.contains("radio link"))
+        assertTrue(ShannonAnomalyRules.summary(event).startsWith("RRC security mode command"))
+    }
+
+    @Test
+    fun `null cipher stays critical at full confidence`() {
+        val anomaly = one(smc(CipherAlgorithm.EEA0, IntegrityAlgorithm.EIA0))
+        assertEquals(ShannonAnomalyType.NULL_CIPHER, anomaly.type)
+        assertEquals(ShannonSeverity.CRITICAL, anomaly.severity)
+        assertEquals(1.0f, anomaly.confidence, 0.0001f)
+    }
+
+    @Test
+    fun `null integrity with a real cipher is a high anomaly`() {
+        val lte = one(smc(CipherAlgorithm.EEA2, IntegrityAlgorithm.EIA0))
+        assertEquals(ShannonAnomalyType.NULL_INTEGRITY, lte.type)
+        assertEquals(ShannonSeverity.HIGH, lte.severity)
+        val nr = one(smc(CipherAlgorithm.NEA2, IntegrityAlgorithm.NIA0, AuthType.NR_5G))
+        assertEquals(ShannonAnomalyType.NULL_INTEGRITY, nr.type)
+    }
+
+    @Test
+    fun `normal security mode commands are not anomalies`() {
+        assertTrue(eval(smc(CipherAlgorithm.EEA2, IntegrityAlgorithm.EIA2)).isEmpty())
+        assertTrue(eval(smc(CipherAlgorithm.A5_3, null, AuthType.GSM)).isEmpty())
+    }
+
+    @Test
+    fun `silent SMS and bad authentication parameters are rated as before`() {
+        val sms = one(NasSignalingEvent.SilentSms(0L, 1L, isDownlink = true))
+        assertEquals(ShannonSeverity.HIGH, sms.severity)
+        assertEquals(0.85f, sms.confidence, 0.0001f)
+        val auth = one(
+            NasSignalingEvent.AuthenticationRequest(0L, 1L, AuthType.LTE, isRandValid = false, isAutnValid = true, isDownlink = true)
+        )
+        assertEquals(ShannonSeverity.MEDIUM, auth.severity)
+        assertEquals(0.6f, auth.confidence, 0.0001f)
+        assertTrue(
+            eval(
+                NasSignalingEvent.AuthenticationRequest(0L, 1L, AuthType.LTE, isRandValid = true, isAutnValid = true, isDownlink = true)
+            ).isEmpty()
+        )
+    }
+}

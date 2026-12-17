@@ -9,9 +9,9 @@ import com.flockyou.data.repository.OwnDeviceMatcher
 
 /** The tracker brands the user switched to quiet; empty by default. */
 fun DetectionSettings.quietedTrackerTypes(): Set<DeviceType> = buildSet {
-    if (quietAirTags) add(DeviceType.AIRTAG)
-    if (quietTiles) add(DeviceType.TILE_TRACKER)
-    if (quietSmartTags) add(DeviceType.SAMSUNG_SMARTTAG)
+    if (quietAirTags) addAll(QuietTrackerPolicy.typesOfSwitch(DeviceType.AIRTAG))
+    if (quietTiles) addAll(QuietTrackerPolicy.typesOfSwitch(DeviceType.TILE_TRACKER))
+    if (quietSmartTags) addAll(QuietTrackerPolicy.typesOfSwitch(DeviceType.SAMSUNG_SMARTTAG))
 }
 
 /**
@@ -22,6 +22,8 @@ fun DetectionSettings.quietedTrackerTypes(): Set<DeviceType> = buildSet {
  * strangers. Each one is a detection row and an alert, and none of them says anything about
  * the user. With a brand's switch on, such a tracker raises no notification, vibration, popup
  * or watch alert and is hidden from the history list until the user asks to see hidden ones.
+ * It is also left out of "Needs attention" (tab, Home count, nav badge), of Home's counts of
+ * today, and of the member list of a pattern card that stays on screen.
  * Nothing else changes for it: it is still detected, stored, re-sighted, fed to the tracker
  * sighting history, the following ledger and correlation, exported, and the automation
  * broadcast is still sent.
@@ -48,12 +50,26 @@ fun DetectionSettings.quietedTrackerTypes(): Set<DeviceType> = buildSet {
  */
 object QuietTrackerPolicy {
 
-    /** Device types that have a switch. */
-    val quietableDeviceTypes: Set<DeviceType> = setOf(
-        DeviceType.AIRTAG,
-        DeviceType.TILE_TRACKER,
-        DeviceType.SAMSUNG_SMARTTAG
+    /**
+     * The switches, keyed by the type that names each one (as stored by
+     * DetectionSettingsRepository.applyQuietTracker), with every device type the switch quiets.
+     *
+     * The AirTag switch also quiets APPLE_FIND_MY_DEVICE (AirPods, third-party Find My
+     * accessories, offline Apple devices). Those were filed as AIRTAG rows until they got their
+     * own type, so this keeps exactly what the switch covered before; its row in the settings
+     * says so (ui/components/QuietTrackersComponents.kt).
+     */
+    val switchCoverage: Map<DeviceType, Set<DeviceType>> = linkedMapOf(
+        DeviceType.AIRTAG to setOf(DeviceType.AIRTAG, DeviceType.APPLE_FIND_MY_DEVICE),
+        DeviceType.TILE_TRACKER to setOf(DeviceType.TILE_TRACKER),
+        DeviceType.SAMSUNG_SMARTTAG to setOf(DeviceType.SAMSUNG_SMARTTAG)
     )
+
+    /** Every device type the switch named by [switchType] quiets; empty for a type without a switch. */
+    fun typesOfSwitch(switchType: DeviceType): Set<DeviceType> = switchCoverage[switchType].orEmpty()
+
+    /** Device types some switch covers. */
+    val quietableDeviceTypes: Set<DeviceType> = switchCoverage.values.flatten().toSet()
 
     /**
      * Correlation types whose only statement about a member is "it was near the other members

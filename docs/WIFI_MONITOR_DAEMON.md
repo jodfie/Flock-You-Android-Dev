@@ -58,7 +58,7 @@ faults to retry with backoff.
 ## Start
 
 ```
-C: START channels=2412,2437,2462,5180 dwell_ms=250 snaplen=256
+C: START channels=2412,2437,2462,5180 dwell_ms=250 snaplen=2048
 S: OK
 S: <pcap stream, until the connection closes>
 ```
@@ -68,6 +68,9 @@ S: <pcap stream, until the connection closes>
   The app sends the empty list.
 - `dwell_ms`: time per channel, 50..5000.
 - `snaplen`: bytes kept per frame including the radiotap header, 128..4096.
+  The app sends 2048 so beacons and probe responses arrive whole: with 256, long beacons
+  lost their RSN element and trailing vendor elements. A beacon that is still cut off and
+  has the privacy bit set is reported as encrypted with an unknown scheme (`[RSN?]`), not WEP.
 - On `START` the daemon takes the chip from the WiFi framework and enters monitor mode: it
   saves the WiFi and scan-always state, switches both off, and restores them later. The app
   never toggles WiFi itself. WiFi connectivity stops; scanning has priority over WiFi data.
@@ -130,10 +133,23 @@ WiFi scanning on in the app (`WifiMonitorAutoPolicy`, `service/WifiMonitorAutoMo
   the "Use WiFi" button; it goes away when capture ends.
 
 App-side timing (`WifiMonitorModeScanner`, `MonitorReconnectTracker`): the handshake must
-be answered within 30 s. While streaming, silence is normal (quiet air): only after 5
-minutes without a single frame does the app treat the connection as failed. A daemon that
-exits closes the socket, which the app sees at once. After a failure it reconnects,
-with a backoff from 2 s doubling to 5 minutes that resets once frames arrive. A missing
+be answered within 30 s. A daemon that exits closes the socket, which the app sees at
+once. After a failure it reconnects, with a backoff from 2 s doubling to 5 minutes that
+resets once frames arrive.
+
+Silence while streaming: platform WiFi scans are off while the daemon holds the chip, so a
+capture that delivers nothing leaves the phone blind to WiFi. After 60 s without a single
+frame the app closes the session (a plain stop) and reconnects once after 2 s. If that
+session is silent too, the app stays disconnected for 5 minutes, so the chip is back with
+WiFi and platform scans run, and then tries monitor mode again; while sessions keep ending
+in silence that pause doubles up to 30 minutes. The count of silent sessions is cleared
+only when frames are still arriving more than 60 s into a session, not by the first frames
+(a capture can deliver a few frames and then go dead). Truly empty air takes the same path:
+a session with the tap open and nothing on the air is valid for the daemon, and the app
+answers it with the same fallback. The pause only helps when platform scans can run:
+45 s into it (the daemon has restored WiFi by then) the app checks that WiFi or "WiFi
+scanning" is on, and if neither is, it tries monitor mode again at once instead of waiting
+(logged once). A missing
 daemon, a permission denial, `ERR unsupported` and a protocol version mismatch are reported
 once and re-checked every 30 minutes; `ERR busy` every 60 s.
 
