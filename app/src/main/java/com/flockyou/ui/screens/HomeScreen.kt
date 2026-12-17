@@ -147,7 +147,8 @@ fun HomeScreen(
                     navigate(Route.Detections)
                 },
                 onNavigate = navigate,
-                onToggleScan = viewModel::toggleScanning
+                onToggleScan = viewModel::toggleScanning,
+                showAircraft = showAircraft
             )
         }
     }
@@ -162,7 +163,8 @@ private fun HomeContent(
     privilegeModeText: String,
     onReviewAttention: () -> Unit,
     onNavigate: (Route) -> Unit,
-    onToggleScan: () -> Unit
+    onToggleScan: () -> Unit,
+    showAircraft: Boolean = false
 ) {
     val spacing = FlockTheme.spacing
     LazyColumn(
