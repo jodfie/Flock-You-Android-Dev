@@ -1,12 +1,16 @@
 # ADS-B receiver over USB (design)
 
-Status: phase 1 (decoder core) and phase 3 (live map layer, aircraft sheet, settings page,
-data path from the scanning service to the UI) are written and unit tested. Phase 2, the USB
-driver, is not: nothing reads a stick yet. Until it does, the only source is "Aircraft demo
-traffic" on the Developer page, which feeds made-up aircraft through the real tracker and is
-labelled as demo on every screen; without it the aircraft pages are hidden
-(`AdsbSources.USB_DRIVER_AVAILABLE`). Phase 4 is a design, not code. Decisions below were
-agreed with the maintainer in issue #78.
+Status (branch `claude/keen-ride-dvsn8i`): phase 1 (decoder core), phase 3 (map layer,
+aircraft sheet, settings page, data path to the UI) and phase 4 (surveillance-aircraft
+detections, watch list, orbit rule, "Aircraft" list screen) are written and unit tested.
+Phase 2 is written on the Kotlin side (device table, USB discovery and permission, the
+I/Q -> demodulator -> decoder source, receiver states, gain) but the native driver
+(`libflockrtlsdr.so`: librtlsdr + libusb through the NDK) is not built yet, so
+`AdsbSources.USB_DRIVER_AVAILABLE` is false and nothing reads a stick. Until it is, the only
+source is "Aircraft demo traffic" on the Developer page, which feeds made-up aircraft through
+the real tracker and rules, is labelled as demo on every screen and is stored as test data
+(never alerts); without it the aircraft pages are hidden. Decisions below were agreed with
+the maintainer in issue #78.
 
 Flock-You receives aircraft broadcasts (Mode S / ADS-B on 1090 MHz) from an RTL-SDR stick
 plugged into the phone's USB-C port, shows every aircraft it hears on the map in real time,
@@ -80,7 +84,7 @@ SampleSource ──► ModeSDemodulator ──► ModeSFrame ──► Crc24 che
 
 | Part | File(s) | Notes |
 |------|---------|-------|
-| Sample source (phase 2) | `adsb/source/SampleSource.kt`, `RtlSdrUsbSource.kt` | Interface: `suspend fun read(buffer: ByteArray): Int`. Implemented over `librtlsdr` + libusb (option A in Decisions taken); an `rtl_tcp` source was rejected. |
+| Sample source (phase 2) | `adsb/source/IqAdsbSource.kt` (`IqSampleReader`, the source), `RtlSdrDriver.kt` (JNI facade), `RtlSdrUsb.kt` (find, permission, open), `RtlSdrDevices.kt` (vendor / product ids from librtlsdr v2.0.2 `known_devices`), `UsbAdsbReceiver.kt` (pure receiver-state rule) | `IqSampleReader.read(buffer): Int` (bytes, 0 = nothing yet, -1 = stopped; `close()` unblocks a read). Implemented over `librtlsdr` + libusb (option A in Decisions taken), opened with the `UsbDeviceConnection` file descriptor; an `rtl_tcp` source was rejected. The native side is not built yet. |
 | USB access | `adsb/source/RtlSdrUsbAccess.kt`, `res/xml/adsb_device_filter.xml` | Permission request by `PendingIntent` from the service; attach/detach handling; one owner at a time. |
 | Demodulator (phase 1, done) | `adsb/demod/ModeSDemodulator.kt` | Pure Kotlin, magnitude lookup table, preamble check, PPM slicing; frames that straddle two sample blocks are found. A transmission that starts between two samples spreads every pulse over two of them; a second preamble check and a two-state Viterbi slicer (levels measured from the preamble, then again from the decided bits) handle that. In a simple synthetic model (linear pulse split, Gaussian noise, all start offsets) the share of frames found went from 93% to 100% at 27 dB, 55% to 74% at 13.5 dB and 33% to 41% at 11 dB; near half a sample late a medium or weak frame is still mostly lost, which magnitudes at 2 Msps cannot recover (a higher sample rate or working on I/Q would). Real numbers need a recording from a stick (phase 2). Emits only DF 17/18 frames with good or one-bit-repaired parity for now. Move to C through the NDK only if profiling on a Pixel shows the JVM cannot keep up with 2 Msps. |
 | Frame checks (phase 1, done) | `adsb/decode/Crc24.kt`, `ModeSFrame.kt` | CRC-24 per DO-260B; one-bit repair for DF 17/18 only, never in the format bits. Address/parity replies (DF 4/5/20/21) are a later step: accepted only for aircraft already confirmed by a DF 17/18 frame. |
@@ -103,8 +107,20 @@ SampleSource ──► ModeSDemodulator ──► ModeSFrame ──► Crc24 che
 
 ### Surveillance aircraft (phase 4)
 
-Detections go through `handleDetection` like every other sensor and follow the usual rules.
-The candidate signals, each needing its own justification and tests:
+Implemented in `adsb/detect/` (`AircraftOrbitAnalyzer`, `AircraftDetectionEngine`,
+`AircraftDetectionFactory`; thresholds in `DetectionConstants.AdsbAircraft`) and called once a
+second from `service/AdsbSubsystem.kt`. Rows: `DeviceType.SURVEILLANCE_AIRCRAFT` (or the
+watch-list entry's device type), protocol RF, methods `AIRCRAFT_ORBIT` / `AIRCRAFT_WATCHLIST`,
+source `ADSB_RECEIVER`, one row per aircraft keyed `adsb:<ICAO>` in `macAddress` (a synthetic
+key, see `DetectionAddress`), rssi unknown. Toggles `RfPattern.AIRCRAFT_ORBIT` and
+`AIRCRAFT_WATCHLIST` (both on by default; ESSENTIAL keeps the watch list only); orbit distance
+(1-10 km, default 3) and laps (1-3, default 1) on the receiver settings page. The aircraft's
+position is not written into the row's text; the orbit centre's distance from the phone only
+while "store location with detections" is on. The watch list is the signature-pack entry type
+`icao_address` (`docs/SIGNATURE_PACKS.md`), so it is imported, verified and wiped with the
+packs. Emergency squawks are shown on the aircraft sheet but raise no detection.
+
+The signals as designed:
 
 | Signal | How | Level on its own |
 |--------|-----|------------------|
@@ -144,21 +160,28 @@ Rules that follow from the existing constraints:
 | Phase | Content | Needs a stick? |
 |-------|---------|----------------|
 | 1 (done) | Decoder core: CRC-24, frame parsing, DF17/18 messages, CPR, aircraft tracker, demodulator fed from 8-bit I/Q. JVM unit tests with cited test vectors and synthetic I/Q built from them; a recorded I/Q fixture from a real stick follows with phase 2. Pure Kotlin, no Android types, not wired into the app yet. | No |
-| 2 | `librtlsdr` + libusb from pinned source through the NDK (CI builds it for every flavor, stripped when the flag is off), notices in `NOTICE.md` and `assets/licenses/`, USB permission dialog and attach/detach, `AdsbSubsystem`, settings switch, service status. Device checks (wipe trigger, Device Integrity) before merge. | Yes |
+| 2 (Kotlin side done) | `librtlsdr` + libusb from pinned source through the NDK (CI builds it for every flavor, stripped when the flag is off), notices in `NOTICE.md` and `assets/licenses/`, USB permission dialog and attach/detach, `AdsbSubsystem`, settings switch, service status. Device checks (wipe trigger, Device Integrity) before merge. | Yes |
 | 3 (done, on demo traffic) | Live map layer, aircraft sheet, "Aircraft heard" list, settings page, hub row, design tokens; data path `AdsbPipeline` → `ScanningServiceState.adsbLive` → IPC (`MSG_ADSB_DATA`, one bounded snapshot a second) → `AdsbViewModel`. Gated by `OEM_FEATURE_ADSB_ENABLED`. Checked on a Pixel 9 Pro XL with demo traffic (v0.1.21); not against real traffic, which needs phase 2. Trail: one point every 5 s, 30 points sent (two and a half minutes), shortened to 8 before any aircraft is dropped from a crowded snapshot. | Yes, to verify |
-| 4 | Surveillance aircraft detections, watch-list import, orbit analysis, wipe paths. | Yes, plus real-world tuning |
+| 4 (done, on demo traffic) | Surveillance aircraft detections, watch-list import (signature packs, `icao_address`), orbit analysis, "Aircraft" list screen (`Route.Aircraft`, flagged aircraft first), badges on the map sheet. JVM tests on synthetic tracks. | Yes, plus real-world tuning |
 
-## What phase 3 leaves for phase 2 and 4
+## What is left for phase 2
 
-- `service/AdsbSubsystem.kt` reports "No receiver attached" when the switch is on without demo
-  traffic. Phase 2 adds the `AdsbMessageSource` that reads the stick, the USB permission
-  request behind "Allow USB access" (state `PERMISSION_NEEDED` is never reported today), the
-  gain setting (stored, shown only with a driver, not applied) and sets
-  `AdsbSources.USB_DRIVER_AVAILABLE`.
-- Aircraft that are also detections (badge on the label and the sheet, detections first in
-  the list) arrive with phase 4.
+- The native library: librtlsdr and libusb from pinned source through the NDK, a small JNI
+  shim implementing `RtlSdrDriver.nativeOpen` / `nativeRead` / `nativeClose` (open with
+  `libusb_wrap_sys_device` on the file descriptor, tune 1090 MHz, 2 Msps, gain step 0 = the
+  tuner's highest gain), notices in `NOTICE.md` and `assets/licenses/`, CI. Once the library
+  is packaged, `AdsbSources.USB_DRIVER_AVAILABLE` turns true by itself and the pages show
+  without demo traffic.
+- Then, on a device with a stick: "No receiver attached" -> "USB permission needed" -> "Allow
+  USB access" -> "Receiving"; unplugging goes back to waiting; a gain change reopens the
+  stick; Doze with the wake lock; a recorded I/Q fixture for the demodulator tests; the wipe
+  trigger and Device Integrity checks with a stick attached.
+- A manifest `USB_DEVICE_ATTACHED` filter built from `RtlSdrDevices` is left out until the
+  driver exists, so Android never offers to open the app for a stick it cannot use; the
+  service polls every 2 s instead.
 - The demo source (`adsb/source/DemoAdsbSource.kt`) centres on the phone's position inside the
-  service and builds messages with `CprEncoder`; nothing of it is stored or sent anywhere.
+  service and builds messages with `CprEncoder`; one aircraft (TEST789) circles about 2 km
+  from the phone so the orbit rule fires on demo traffic. Nothing of it is sent anywhere.
 
 ## Known gaps of the decoder core (audit, December 2026)
 

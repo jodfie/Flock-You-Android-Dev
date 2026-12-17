@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-Flock-You is a privacy-first surveillance detection Android app ("Watch the Watchers"). All processing is 100% on-device with zero cloud connectivity. The app detects nearby surveillance equipment, trackers, IMSI catchers, and monitoring devices across 7 detection protocols and 77 device types (`DeviceType`), matched by 67 SSID and 66 BLE name patterns plus OUI, service-UUID and company-ID tables.
+Flock-You is a privacy-first surveillance detection Android app ("Watch the Watchers"). All processing is 100% on-device with zero cloud connectivity. The app detects nearby surveillance equipment, trackers, IMSI catchers, and monitoring devices across 7 detection protocols and 78 device types (`DeviceType`), matched by 67 SSID and 66 BLE name patterns plus OUI, service-UUID and company-ID tables.
 
 ## Build Commands
 
@@ -121,6 +121,7 @@ Every route in `ui/navigation/Route.kt`, with its `legacyName`:
 | Group | `Route` (`legacyName`) |
 |---|---|
 | Tab graph | `Main` (`main`), `Home` (`home`), `Detections` (`detections`), `Nearby` (`nearby`), `Map` (`map`) |
+| Aircraft (`ADSB_ENABLED`) | `AdsbReceiver` (`aircraft_receiver`), `Aircraft` (`aircraft`) |
 | Detail and tools | `DetectionDetail(id)` (`detection_detail?id=`), `TrackerLocate(mac, name, type)` (`tracker_locate?mac=&name=&type=`), `RouteSweep` (`route_sweep`), `EvidenceBundle` (`evidence_bundle`), `BugSweep` (`bug_sweep`) |
 | Sensor screens | `Cellular` (`cellular`), `WifiSecurity` (`wifi_security`), `Bluetooth` (`bluetooth`), `SatelliteDetection` (`satellite_detection`), `Gnss` (`gnss`), `UltrasonicDetection` (`ultrasonic_detection`), `RfDetection` (`rf_detection`), `Flipper` (`flipper`) |
 | Cell history | `CellInfo` (`cell_info`), `CellTimeline` (`cell_timeline`), `CellTower(cellId)` (`cell_tower?id=`) |
@@ -631,7 +632,7 @@ One row per feature; each package has small, single-purpose files (none over ~60
 |---------|-------|------|
 | Vendor signatures | `data/model/VendorBleSignatures.kt`, `DetectionPatternsVendorOuis.kt`, `DeviceTypeInfoVendorEntries.kt`, `detection/handler/BleVendorSignatureChecks.kt` | Bluetooth SIG company-ID / member-UUID signatures (camera glasses, Sidewalk endpoint frame, Verkada/Hikvision/Axis, Motorola Solutions) and IEEE OUIs for camera and ALPR makers; BLE check runs as priority 5b |
 | Drone Remote ID | `detection/remoteid/` (parser, tracker, snapshot, factory), `service/RemoteIdScanHooks.kt`, `scanner/remoteid/RemoteIdNanScanner.kt`, `ui/components/RemoteId*.kt` | ASTM F3411 over BLE 4/5 (UUID 0xFFFA), WiFi beacon IE (API 30+), opt-in WiFi Aware; one row per drone; drone and operator position in `rawData` |
-| Aircraft receiver (ADS-B) | `adsb/` (decode, demod, track; `live/` snapshot, wording and IPC bounds; `source/` message sources), `service/AdsbSubsystem.kt`, `data/AdsbSettings.kt`, `ui/components/AdsbLiveMapLayer.kt`, `ui/screens/MapAdsbLayer.kt` + `MapAdsbSheet.kt`, `ui/screens/settings/AdsbSettingsScreen.kt` | Live aircraft on the map, not detection rows: tracker snapshot once a second over IPC (`MSG_ADSB_DATA`). The USB driver does not exist yet (`AdsbSources.USB_DRIVER_AVAILABLE`); the only source is the developer demo traffic, and the pages are hidden without it. See `docs/ADSB_RECEIVER.md` |
+| Aircraft receiver (ADS-B) | `adsb/` (decode, demod, track; `live/` snapshot, wording and IPC bounds; `source/` message sources incl. the USB stick: `IqAdsbSource`, `RtlSdrUsb`, `RtlSdrDevices`, `RtlSdrDriver`; `detect/` surveillance-aircraft rules), `service/AdsbSubsystem.kt`, `data/AdsbSettings.kt`, `ui/components/AdsbLiveMapLayer.kt`, `ui/screens/MapAdsbLayer.kt` + `MapAdsbSheet.kt`, `ui/screens/aircraft/AircraftScreen.kt` (`Route.Aircraft`), `ui/screens/settings/AdsbSettingsScreen.kt` | Live aircraft on the map and in the Aircraft list: tracker snapshot once a second over IPC (`MSG_ADSB_DATA`). Aircraft that orbit near the phone or match a watch list (signature-pack entry `icao_address`) become `SURVEILLANCE_AIRCRAFT` rows (`RfPattern.AIRCRAFT_ORBIT` / `AIRCRAFT_WATCHLIST`, row key `adsb:<ICAO>`) through `handleDetection`. The native USB driver is not built yet (`AdsbSources.USB_DRIVER_AVAILABLE` is true only when `libflockrtlsdr.so` loads); until then the only source is the developer demo traffic (stored as test data), and the pages are hidden without it. See `docs/ADSB_RECEIVER.md` |
 | UWB awareness | `detection/uwb/UwbCapability.kt` | Phone UWB hardware check and which tracker models carry UWB; the app never ranges |
 | Tracker locate | `locate/`, `ui/screens/TrackerLocateScreen.kt` | UI-process low-latency scan, RSSI gauge, address-rotation follower, non-owner play-sound (DULT, AirTag) |
 | Device Integrity | `integrity/`, `ui/screens/DeviceIntegrityScreen.kt` | Monitoring-app (stalkerware) audit (`StalkerwareAuditor`, `StalkerwareScorer`), mic/camera in-use monitor, USB findings, 2G exposure; findings are not detections |
